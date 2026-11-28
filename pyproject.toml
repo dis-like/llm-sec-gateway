@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llm-sec-gateway"
-version = "0.1.0"
+version = "0.7.0"
 description = "An OpenAI-compatible LLM Security Gateway (AI Firewall) with prompt injection defense, streaming PII redaction, rate limiting, audit logging, and MCP security scanning."
 readme = "README.md"
 license = "MIT"
@@ -36,6 +36,9 @@ dev = [
     "pytest-asyncio>=0.24.0",
     "ruff>=0.7.0",
 ]
+
+[project.scripts]
+llm-sec-eval = "benchmark.run_eval:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

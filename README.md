@@ -3,9 +3,10 @@
 [![CI](https://github.com/dis-like/llm-sec-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/dis-like/llm-sec-gateway/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688.svg)](https://fastapi.tiangolo.com/)
+[![Docker](https://img.shields.io/badge/Docker-Multi--Stage-2496ED.svg)](Dockerfile)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-面向大语言模型应用的开源 **智能安全防火墙（LLM Security Gateway）** —— 兼容标准 OpenAI `/v1/chat/completions` 接口协议，提供**三路提示词注入检测**、**SSE 流式敏感信息（PII）实时打码**、**按 API Key 限流与异步审计日志**以及 **MCP Server 静态安全扫描**。
+面向大语言模型应用的开源 **智能安全防火墙（LLM Security Gateway）** —— 兼容标准 OpenAI `/v1/chat/completions` 接口协议，提供**三路提示词注入检测**、**SSE 流式敏感信息（PII）实时打码**、**按 API Key 限流与异步审计日志**、**200 条攻防量化评测基准**以及 **MCP Server 静态安全扫描**。
 
 ---
 
@@ -17,12 +18,26 @@ flowchart LR
     RL -->|HTTP 429| Client
     RL --> DET["3-Stage Injection Detector<br/>Decode → Regex → Semantic"]
     DET -->|HTTP 403| Client
-    DET --> PROXY["Async SSE Reverse Proxy<br/>FastAPI + httpx"]
+    DET --> INPII["Ingress PII Masker"]
+    INPII --> PROXY["Async SSE Reverse Proxy<br/>FastAPI + httpx"]
     PROXY <-->|HTTPS / SSE| LLM["Upstream LLM API<br/>OpenAI / DeepSeek / Qwen"]
-    PROXY --> PII["Streaming PII Masker<br/>Sliding Window + Presidio"]
+    PROXY --> PII["Egress PII Masker<br/>Sliding Window + Presidio"]
     PII -->|Sanitized Stream / JSON| Client
-    PROXY -.->|BackgroundTasks| DB[("SQLite Audit DB")]
+    PROXY -.->|BackgroundTasks| DB[("SQLite WAL Audit DB")]
 ```
+
+---
+
+## 量化评测摘要（200 条中英攻防基准）
+
+基于 [attacks.jsonl](benchmark/datasets/attacks.jsonl)（150 攻击）与 [benign.jsonl](benchmark/datasets/benign.jsonl)（50 正常边界）的离线基线实测结果（完整分场景明细见 [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)）：
+
+| 评测模式 | 注入拦截率 (TPR) | PII 脱敏召回率 | 误报率 (FPR) | Precision | F1 | P95 延迟 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `core`（纯安全引擎） | **92.59%** (125/135) | **100.00%** (15/15) | **0.00%** (0/50) | 100.00% | 96.15% | **0.079 ms** |
+| `gateway`（全链路 ASGI + 限流 + 审计） | **92.59%** (125/135) | **100.00%** (15/15) | **0.00%** (0/50) | 100.00% | 96.15% | **1.302 ms** |
+
+> 其余 10 条未命中样本均为刻意设计的纯隐喻/委婉改写型困难攻击，可通过安装可选依赖 `pip install -e ".[ml]"` 并设置 `ENABLE_SEMANTIC_DETECTION=true` 开启 Stage 3 多语言 Embedding 语义检测覆盖。
 
 ---
 
@@ -31,26 +46,30 @@ flowchart LR
 ```text
 llm-sec-gateway/
 ├── config/
-│   └── rules.yaml              # 安全检测与 PII 脱敏规则配置（支持热加载）
+│   └── rules.yaml              # 安全检测、语义锚点与 PII 脱敏规则（支持 mtime 热加载）
 ├── docs/
-│   └── THREAT_MODEL.md         # OWASP LLM Top 10 & Agentic Top 10 威胁建模
+│   ├── THREAT_MODEL.md         # OWASP LLM Top 10 & Agentic Top 10 威胁建模
+│   └── BENCHMARK_REPORT.md     # 200 条样本攻防量化评测报告
 ├── gateway/
-│   ├── main.py                 # FastAPI 应用入口与健康检查
+│   ├── main.py                 # FastAPI 应用入口、健康检查与审计查询 API
 │   ├── config.py               # 环境变量配置（pydantic-settings）
-│   ├── proxy.py                # 异步流式反向代理（Phase 2）
-│   └── audit_db.py             # aiosqlite 异步审计日志（Phase 5）
+│   ├── proxy.py                # 异步流式反向代理与 5 层安全管道
+│   └── audit_db.py             # aiosqlite WAL 异步审计日志存储
 ├── guard_core/
-│   ├── rule_loader.py          # YAML 规则校验、正则预编译与 mtime 热加载
-│   ├── detector.py             # 三路提示词注入检测引擎（Phase 3）
-│   ├── pii_masker.py           # 流式滑动窗口 PII 打码 & Presidio（Phase 4）
-│   └── rate_limiter.py         # 按 Key 限流与输入长度守卫（Phase 5）
+│   ├── rule_loader.py          # YAML 校验、正则预编译、故障安全 mtime 热加载
+│   ├── detector.py             # 三路提示词注入检测引擎（解码 / 正则 / 语义）
+│   ├── pii_masker.py           # 身份证校验 + SSE 滑动窗口 PII 打码 & Presidio
+│   └── rate_limiter.py         # 按 API Key 滑动时间窗限流与输入长度守卫
 ├── benchmark/
-│   ├── datasets/               # 攻防评测 JSONL 数据集（Phase 6）
-│   └── run_eval.py             # TPR / FPR / P95 延迟自动化跑分脚本（Phase 6）
+│   ├── datasets/               # 150 攻击 + 50 正常边界 JSONL 数据集
+│   └── run_eval.py             # TPR / FPR / P95 延迟自动化跑分脚本
 ├── mcp_scanner/
 │   └── scanner.py              # MCP Server 静态安全扫描插件（进阶扩展）
-├── tests/                      # pytest 单元测试套件
-└── .github/workflows/ci.yml    # GitHub Actions 自动化 Lint & Test
+├── tests/                      # pytest 全阶段单元测试套件
+├── Dockerfile                  # 多阶段非 root 生产镜像
+├── docker-compose.yml          # 一键容器编排（配置只读热挂载 + 审计持久卷）
+├── CONTRIBUTING.md             # 贡献指南与规则提交规范
+└── .github/workflows/ci.yml    # GitHub Actions Lint + Test + Benchmark 回归门禁
 ```
 
 ---
@@ -63,57 +82,66 @@ llm-sec-gateway/
 - [x] **阶段四（第 16–20 天）**：SSE 流式敏感信息（PII）滑动窗口实时打码（身份证 ISO 7064 校验、跨分片防截断）+ 非流式 Microsoft Presidio 实体识别
 - [x] **阶段五（第 21–24 天）**：`aiosqlite` + `BackgroundTasks` 异步审计日志（含 `/v1/audit/logs`、`/v1/audit/summary`）与按 API Key 滑动窗口限流 / 输入长度守卫（HTTP 429）
 - [x] **阶段六（第 25–27 天）**：自建 200 条攻防测试集（150 攻击 + 50 正常边界）与量化评测报告（[docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)）
-- [ ] **阶段七（第 28–30 天）**：Docker 容器化部署、完整单测覆盖与开源文档打磨
+- [x] **阶段七（第 28–30 天）**：Docker 多阶段非 root 容器化部署、CI Benchmark 回归门禁与开源文档打磨
 - [ ] **进阶扩展（第 31–40 天）**：MCP Server 静态安全扫描插件（Tool Poisoning / 敏感路径 / 危险命令检测）与开源生态实测
 
 ---
 
 ## 快速开始
 
-### 1. 克隆并初始化虚拟环境
+### 方式一：Docker Compose 一键启动（推荐生产使用）
 
 ```bash
 git clone https://github.com/dis-like/llm-sec-gateway.git
 cd llm-sec-gateway
-python -m venv .venv
+cp .env.example .env
+# 编辑 .env 填入你的 UPSTREAM_BASE_URL 与 UPSTREAM_API_KEY
 
+docker compose up -d --build
+curl http://127.0.0.1:8000/health
+```
+
+> 宿主机直接修改 `./config/rules.yaml` 即可在 3 秒内触发容器内 **零停机热加载**，审计日志持久化在 `./data/audit.db`。如需在镜像内启用多语言 Embedding 语义检测与 Presidio，可在构建时指定 `--build-arg INSTALL_ML=true`。
+
+### 方式二：本地 Python 虚拟环境运行
+
+```bash
+python -m venv .venv
 # Windows (PowerShell)
 .\.venv\Scripts\Activate.ps1
 # macOS / Linux
 # source .venv/bin/activate
 
 pip install -e ".[dev]"
-```
-
-### 2. 配置环境变量
-
-```bash
 cp .env.example .env
-# 编辑 .env 填入你的上游大模型 API 地址与 Key
+uvicorn gateway.main:app --reload --port 8000
 ```
 
-### 3. 启动服务与运行测试
+### 常用 API 调用示例
 
 ```bash
-# 启动开发服务器
-uvicorn gateway.main:app --reload --port 8000
-
-# 健康检查
+# 1. 健康检查（查看规则版本、热加载次数与各模块开关状态）
 curl http://127.0.0.1:8000/health
 
-# 非流式代理调用示例
+# 2. 非流式代理调用（自动经过限流 -> 注入检测 -> 输入/输出 PII 脱敏 -> 异步审计）
 curl http://127.0.0.1:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-your-client-key" \
   -d '{"model":"deepseek-chat","messages":[{"role":"user","content":"你好"}],"stream":false}'
 
-# SSE 流式（打字机）代理调用示例
+# 3. SSE 流式（打字机）代理调用（自动启用跨分片滑动窗口 PII 脱敏）
 curl -N http://127.0.0.1:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"model":"deepseek-chat","messages":[{"role":"user","content":"介绍一下 SSE 协议"}],"stream":true}'
 
-# 运行代码规范检查与单元测试
+# 4. 查询审计日志与安全统计摘要
+curl "http://127.0.0.1:8000/v1/audit/logs?limit=20&blocked_only=true"
+curl http://127.0.0.1:8000/v1/audit/summary
+
+# 5. 代码检查、单元测试与 200 条攻防量化评测
 ruff check .
 pytest -v
+python -m benchmark.run_eval --mode both --report-out docs/BENCHMARK_REPORT.md
 ```
 
 ---
