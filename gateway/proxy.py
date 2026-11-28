@@ -1,9 +1,13 @@
-"""OpenAI-compatible asynchronous streaming reverse proxy (Phase 2 + Phase 3).
+"""OpenAI-compatible asynchronous streaming reverse proxy (Phase 2 + Phase 3 + Phase 4).
 
-Forwards ``POST /v1/chat/completions`` requests to an upstream OpenAI-compatible
-LLM API (e.g., DeepSeek, Qwen/DashScope, OpenAI, Ollama) using a shared
-``httpx.AsyncClient`` pool. Before forwarding, untrusted user/tool messages pass
-through the Phase 3 three-stage prompt injection detector.
+Pipeline for ``POST /v1/chat/completions``:
+1. Request validation (OpenAI JSON schema basics)
+2. Phase 3: Three-stage prompt injection detection (HTTP 403 on block)
+3. Phase 4 (Ingress): Input-side PII redaction before forwarding upstream
+4. Phase 2: Async HTTPX forwarding (non-streaming JSON or SSE streaming)
+5. Phase 4 (Egress):
+   - Non-streaming: Regex + optional Microsoft Presidio NER PII redaction
+   - Streaming SSE: Sliding-window real-time redaction on ``choices[].delta.content``
 """
 
 from __future__ import annotations
@@ -20,6 +24,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from gateway.config import GatewaySettings
 from guard_core.detector import DetectionResult, PromptInjectionDetector
+from guard_core.pii_masker import PIIMaskResult, StreamingPIIMasker
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +74,28 @@ def _detection_headers(detection: DetectionResult | None) -> dict[str, str]:
         headers["X-Gateway-Risk"] = detection.risk_level
     if detection.stage and detection.stage != "none":
         headers["X-Gateway-Detect-Stage"] = detection.stage
+    return headers
+
+
+def _pii_headers(
+    input_pii: PIIMaskResult | None,
+    output_pii: PIIMaskResult | None = None,
+) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    rule_ids: list[str] = []
+
+    if input_pii is not None and input_pii.redacted_count > 0:
+        headers["X-Gateway-PII-Input-Redacted"] = str(input_pii.redacted_count)
+        rule_ids.extend(input_pii.matched_rule_ids)
+
+    if output_pii is not None and output_pii.redacted_count > 0:
+        headers["X-Gateway-PII-Output-Redacted"] = str(output_pii.redacted_count)
+        for rid in output_pii.matched_rule_ids:
+            if rid not in rule_ids:
+                rule_ids.append(rid)
+
+    if rule_ids:
+        headers["X-Gateway-PII-Rules"] = ",".join(rule_ids)
     return headers
 
 
@@ -122,18 +149,55 @@ def _validate_chat_payload(raw_body: bytes) -> tuple[dict[str, Any] | None, str 
     return payload, None
 
 
-async def _sse_line_stream(upstream_resp: httpx.Response) -> AsyncIterator[bytes]:
-    """Yield SSE lines without breaking UTF-8 boundaries and always close upstream."""
+async def _sse_line_stream(
+    upstream_resp: httpx.Response,
+    *,
+    pii_masker: StreamingPIIMasker | None = None,
+    request_id: str = "",
+) -> AsyncIterator[bytes]:
+    """Yield SSE lines with optional sliding-window PII masking and always close upstream."""
+    sse_session = pii_masker.create_sse_session() if pii_masker is not None else None
+    suppress_next_blank = False
+
     try:
         async for line in upstream_resp.aiter_lines():
-            yield f"{line}\n".encode()
+            if sse_session is None:
+                yield f"{line}\n".encode()
+                continue
+
+            if suppress_next_blank and line == "":
+                suppress_next_blank = False
+                continue
+
+            emitted_lines = sse_session.process_line(line)
+            if not emitted_lines:
+                if line.startswith("data:"):
+                    suppress_next_blank = True
+                continue
+
+            suppress_next_blank = False
+            for out_line in emitted_lines:
+                yield f"{out_line}\n".encode()
+
+        # Flush any buffered tail if upstream closed without sending [DONE]
+        if sse_session is not None:
+            remaining_frames = sse_session.flush_all()
+            for frame in remaining_frames:
+                yield f"{frame}\n\n".encode()
+            if sse_session.total_redacted > 0:
+                logger.info(
+                    "Redacted %d PII span(s) in SSE stream %s (rules=%s)",
+                    sse_session.total_redacted,
+                    request_id,
+                    sse_session.matched_rule_ids,
+                )
     finally:
         await upstream_resp.aclose()
 
 
 @router.post("/v1/chat/completions")
 async def chat_completions_proxy(request: Request) -> Response:
-    """Inspect and proxy OpenAI ``/v1/chat/completions`` requests (non-streaming & SSE)."""
+    """Inspect, redact PII, and proxy OpenAI ``/v1/chat/completions`` requests."""
     request_id = request.headers.get("x-request-id") or f"gw-{uuid.uuid4().hex[:12]}"
     raw_body = await request.body()
 
@@ -193,10 +257,25 @@ async def chat_completions_proxy(request: Request) -> Response:
                 detection.stage,
             )
 
+    # Phase 4 (Ingress): Redact PII in outgoing payload before sending to upstream LLM
+    pii_masker: StreamingPIIMasker | None = getattr(request.app.state, "pii_masker", None)
+    input_pii: PIIMaskResult | None = None
+    forward_payload = payload
+    if pii_masker is not None:
+        forward_payload, input_pii = pii_masker.mask_chat_payload(payload, use_presidio=False)
+        request.state.pii_input_result = input_pii
+        if input_pii.redacted_count > 0:
+            logger.info(
+                "Redacted %d input PII span(s) on request %s (rules=%s)",
+                input_pii.redacted_count,
+                request_id,
+                input_pii.matched_rule_ids,
+            )
+
     cfg: GatewaySettings = request.app.state.settings
     client: httpx.AsyncClient = request.app.state.http_client
 
-    is_stream = bool(payload.get("stream", False))
+    is_stream = bool(forward_payload.get("stream", False))
     upstream_url = _build_upstream_url(cfg.upstream_base_url, "/chat/completions")
     upstream_headers = _build_upstream_headers(
         request,
@@ -210,19 +289,23 @@ async def chat_completions_proxy(request: Request) -> Response:
         return await _forward_streaming(
             client=client,
             upstream_url=upstream_url,
-            payload=payload,
+            payload=forward_payload,
             headers=upstream_headers,
             request_id=request_id,
-            security_headers=security_headers,
+            security_headers={**security_headers, **_pii_headers(input_pii)},
+            pii_masker=pii_masker,
         )
 
     return await _forward_non_streaming(
         client=client,
         upstream_url=upstream_url,
-        payload=payload,
+        payload=forward_payload,
         headers=upstream_headers,
         request_id=request_id,
         security_headers=security_headers,
+        pii_masker=pii_masker,
+        input_pii=input_pii,
+        request=request,
     )
 
 
@@ -234,6 +317,9 @@ async def _forward_non_streaming(
     headers: dict[str, str],
     request_id: str,
     security_headers: dict[str, str],
+    pii_masker: StreamingPIIMasker | None,
+    input_pii: PIIMaskResult | None,
+    request: Request,
 ) -> Response:
     try:
         upstream_resp = await client.post(
@@ -248,7 +334,7 @@ async def _forward_non_streaming(
             error_type="upstream_timeout",
             code="gateway_timeout",
             request_id=request_id,
-            extra_headers=security_headers,
+            extra_headers={**security_headers, **_pii_headers(input_pii)},
         )
     except httpx.RequestError as exc:
         return _openai_error(
@@ -257,17 +343,44 @@ async def _forward_non_streaming(
             error_type="upstream_connection_error",
             code="bad_gateway",
             request_id=request_id,
-            extra_headers=security_headers,
+            extra_headers={**security_headers, **_pii_headers(input_pii)},
         )
 
     media_type = upstream_resp.headers.get("content-type", "application/json")
+    content_bytes = upstream_resp.content
+    output_pii: PIIMaskResult | None = None
+
+    # Phase 4 (Egress - Non-Streaming): Regex + optional Presidio NER redaction
+    if pii_masker is not None and 200 <= upstream_resp.status_code < 300:
+        try:
+            resp_json = upstream_resp.json()
+        except ValueError:
+            resp_json = None
+
+        if isinstance(resp_json, dict):
+            sanitized_json, output_pii = await pii_masker.amask_response_payload(
+                resp_json,
+                use_presidio=True,
+            )
+            request.state.pii_output_result = output_pii
+            if output_pii.redacted_count > 0:
+                content_bytes = json.dumps(sanitized_json, ensure_ascii=False).encode("utf-8")
+                media_type = "application/json"
+                logger.info(
+                    "Redacted %d output PII span(s) on request %s (rules=%s)",
+                    output_pii.redacted_count,
+                    request_id,
+                    output_pii.matched_rule_ids,
+                )
+
     response_headers = {
         "X-Request-ID": request_id,
         "X-Gateway-Mode": "non-stream",
         **security_headers,
+        **_pii_headers(input_pii, output_pii),
     }
     return Response(
-        content=upstream_resp.content,
+        content=content_bytes,
         status_code=upstream_resp.status_code,
         media_type=media_type,
         headers=response_headers,
@@ -282,6 +395,7 @@ async def _forward_streaming(
     headers: dict[str, str],
     request_id: str,
     security_headers: dict[str, str],
+    pii_masker: StreamingPIIMasker | None,
 ) -> Response:
     upstream_req = client.build_request(
         "POST",
@@ -329,7 +443,7 @@ async def _forward_streaming(
         )
 
     return StreamingResponse(
-        _sse_line_stream(upstream_resp),
+        _sse_line_stream(upstream_resp, pii_masker=pii_masker, request_id=request_id),
         status_code=upstream_resp.status_code,
         media_type="text/event-stream",
         headers={

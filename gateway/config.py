@@ -25,6 +25,12 @@ class GatewaySettings(BaseSettings):
     enable_semantic_detection: bool = False
     embedding_model_name: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 
+    enable_pii_masking: bool = True
+    enable_presidio: bool = False
+    pii_stream_window_chunks: int = 4
+    pii_presidio_entities: str = "PERSON,ORGANIZATION"
+    pii_presidio_score_threshold: float = 0.65
+
     default_rate_limit_qpm: int = 60
     default_max_input_chars: int = 12000
     audit_db_path: str = "data/audit.db"
