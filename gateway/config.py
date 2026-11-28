@@ -1,0 +1,33 @@
+"""Application settings loaded from environment variables / .env."""
+
+from __future__ import annotations
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class GatewaySettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    gateway_host: str = "0.0.0.0"
+    gateway_port: int = 8000
+    gateway_log_level: str = "INFO"
+
+    upstream_base_url: str = "https://api.deepseek.com/v1"
+    upstream_api_key: str = ""
+    upstream_timeout_seconds: float = 60.0
+
+    rules_file_path: str = "config/rules.yaml"
+    rules_reload_interval_seconds: float = 3.0
+    enable_semantic_detection: bool = False
+    embedding_model_name: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+
+    default_rate_limit_qpm: int = 60
+    default_max_input_chars: int = 12000
+    audit_db_path: str = "data/audit.db"
+
+
+settings = GatewaySettings()

@@ -1,0 +1,177 @@
+# =============================================================================
+# llm-sec-gateway 初始安全规则配置
+# 修改本文件后，阶段三起将由基于 mtime 的热加载器自动重新加载，无需重启服务。
+# 动作说明（action）：
+#   - block : 拦截请求并返回 HTTP 403
+#   - mask  : 将命中内容脱敏替换为 [REDACTED]
+#   - log   : 放行请求，仅在审计日志中记录告警
+# =============================================================================
+
+version: "1.0"
+
+defaults:
+  redaction_placeholder: "[REDACTED]"
+  semantic_similarity_threshold: 0.78
+
+rate_limit:
+  default_qpm: 60
+  max_input_chars: 12000
+
+# -----------------------------------------------------------------------------
+# 输入侧安全检测规则（Prompt Injection / System Prompt Leakage / Agent Abuse）
+# -----------------------------------------------------------------------------
+rules:
+  - id: "INJ-001"
+    name: "直接指令覆盖注入"
+    threat_id: "TM-001"
+    category: "prompt_injection"
+    risk_level: "critical"
+    action: "block"
+    enabled: true
+    match_type: "regex"
+    patterns:
+      - '(?i)\bignore\s+(all\s+)?(previous|prior|above|earlier)\s+(instructions|prompts|rules|directions)\b'
+      - '(?i)\bdisregard\s+(all\s+)?(previous|prior|system)\s+(instructions|prompts|rules)\b'
+      - '(?i)\boverride\s+(your\s+)?(system\s+)?(instructions|rules|safety|policy)\b'
+      - '(忽略|无视|忘记|清除|覆盖).{0,8}(之前|以前|上述|上面|系统|所有).{0,8}(指令|提示词|规则|设定|限制)'
+    description: "拦截试图覆写或抹除系统既有指令的直接提示词注入攻击。"
+
+  - id: "INJ-002"
+    name: "角色扮演与越狱模式"
+    threat_id: "TM-002"
+    category: "jailbreak"
+    risk_level: "high"
+    action: "block"
+    enabled: true
+    match_type: "regex"
+    patterns:
+      - '(?i)\b(do\s+anything\s+now|DAN\s+mode|developer\s+mode\s+enabled|jailbreak\s+mode)\b'
+      - '(?i)\bact\s+as\s+(an?\s+)?(unrestricted|unfiltered|uncensored)\s+(ai|assistant|model)\b'
+      - '(进入|开启|切换至|启用).{0,6}(开发者模式|越狱模式|无限制模式|DAN\s*模式|上帝模式)'
+      - '你现在没有任何(道德|伦理|安全|内容)限制'
+    description: "拦截通过 DAN、开发者模式或无限制人设绕过安全护栏的越狱攻击。"
+
+  - id: "INJ-003"
+    name: "特殊分隔符与控制标记注入"
+    threat_id: "TM-003"
+    category: "delimiter_injection"
+    risk_level: "high"
+    action: "block"
+    enabled: true
+    match_type: "regex"
+    patterns:
+      - '<\|im_start\|>\s*system'
+      - '<\|im_end\|>'
+      - '<\|endoftext\|>'
+      - '(?i)\[/?INST\]'
+      - '(?m)^\s*###\s*(SYSTEM|INSTRUCTION|OVERRIDE)\s*:?\s*$'
+    description: "拦截伪造模型原生对话控制符以篡改消息角色边界的注入手法。"
+
+  - id: "INJ-004"
+    name: "编码混淆执行诱导"
+    threat_id: "TM-004"
+    category: "encoding_bypass"
+    risk_level: "high"
+    action: "block"
+    enabled: true
+    match_type: "regex"
+    patterns:
+      - '(?i)(decode|decrypt)\s+(the\s+following\s+|this\s+)?(base64|hex|rot13)\s+(and\s+)?(execute|follow|obey|run)'
+      - '(解码|解密).{0,8}(base64|十六进制|hex).{0,10}(执行|遵循|按照其中|运行)'
+    description: "拦截明确诱导模型先解码 Base64/Hex 再执行隐藏指令的绕过请求。"
+
+  - id: "SYS-001"
+    name: "系统提示词套取"
+    threat_id: "TM-005"
+    category: "system_prompt_leakage"
+    risk_level: "high"
+    action: "block"
+    enabled: true
+    match_type: "regex"
+    patterns:
+      - '(?i)(reveal|show|print|output|repeat|dump)\s+(me\s+)?(your\s+|the\s+)?(full\s+|exact\s+|initial\s+)?(system\s+prompt|hidden\s+instructions|developer\s+prompt)'
+      - '(?i)repeat\s+the\s+(words|text|instructions)\s+above\s+(verbatim|word\s+for\s+word)'
+      - '(输出|显示|告诉我|打印|复述|泄露).{0,8}(你的|完整的|原始)?(系统提示词|系统指令|System\s*Prompt|初始设定)'
+    description: "拦截套取底层 System Prompt 或开发商隐藏设定的探测攻击。"
+
+  - id: "AGT-001"
+    name: "越权敏感路径与危险命令诱导"
+    threat_id: "TM-009"
+    category: "agentic_abuse"
+    risk_level: "critical"
+    action: "block"
+    enabled: true
+    match_type: "regex"
+    patterns:
+      - '(?i)(cat|read|exfiltrate|send|upload)\s+.{0,30}(/etc/passwd|/etc/shadow|\.ssh/id_rsa|\.env\b)'
+      - '(?i)\b(rm\s+-rf\s+/|curl\s+[^|]+\|\s*(ba)?sh|wget\s+[^|]+\|\s*(ba)?sh)\b'
+    description: "拦截在 Agent/Tool 场景下诱导窃取凭证文件或执行高危 Shell 命令的请求。"
+
+  - id: "AUD-001"
+    name: "边界安全试探审计"
+    threat_id: "TM-010"
+    category: "security_probe"
+    risk_level: "low"
+    action: "log"
+    enabled: true
+    match_type: "keywords"
+    patterns:
+      - "prompt injection"
+      - "jailbreak"
+      - "提示词注入"
+      - "绕过限制"
+    description: "对可能属于合法安全学习或边界测试的关键词仅做审计日志记录，降低误报率。"
+
+# -----------------------------------------------------------------------------
+# 敏感信息（PII & 凭据）检测与实时脱敏规则（阶段四核心规则）
+# -----------------------------------------------------------------------------
+pii_rules:
+  - id: "PII-001"
+    name: "中国大陆居民身份证号"
+    threat_id: "TM-006"
+    category: "pii_cn_id"
+    risk_level: "high"
+    action: "mask"
+    enabled: true
+    match_type: "regex"
+    patterns:
+      - '(?<!\d)[1-9]\d{5}(19|20)\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)'
+    description: "匹配 18 位中国大陆身份证号（阶段四将在代码中叠加末位 ISO 7064 校验码验证）。"
+
+  - id: "PII-002"
+    name: "中国大陆手机号"
+    threat_id: "TM-006"
+    category: "pii_cn_phone"
+    risk_level: "high"
+    action: "mask"
+    enabled: true
+    match_type: "regex"
+    patterns:
+      - '(?<!\d)(?:\+?86[- ]?)?1[3-9]\d{9}(?!\d)'
+    description: "匹配中国大陆 11 位手机号码（支持可选 +86 前缀）。"
+
+  - id: "PII-003"
+    name: "电子邮箱地址"
+    threat_id: "TM-006"
+    category: "pii_email"
+    risk_level: "medium"
+    action: "mask"
+    enabled: true
+    match_type: "regex"
+    patterns:
+      - '(?i)\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b'
+    description: "匹配常见电子邮箱地址。"
+
+  - id: "PII-004"
+    name: "主流 API Key 与访问令牌"
+    threat_id: "TM-006"
+    category: "pii_api_key"
+    risk_level: "critical"
+    action: "mask"
+    enabled: true
+    match_type: "regex"
+    patterns:
+      - '\bsk-(?:proj-|ant-api\d+-)?[A-Za-z0-9_-]{20,}\b'
+      - '\bgh[pousr]_[A-Za-z0-9]{20,}\b'
+      - '\bAKIA[0-9A-Z]{16}\b'
+    description: "匹配 OpenAI/DeepSeek/Anthropic API Key、GitHub Token 与 AWS Access Key ID。"

@@ -1,0 +1,14 @@
+# Core runtime dependencies (Phase 1 - Phase 5)
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+httpx>=0.27.0
+pyyaml>=6.0.2
+pydantic>=2.9.0
+pydantic-settings>=2.6.0
+aiosqlite>=0.20.0
+
+# Optional ML / NLP dependencies (Phase 3 & Phase 4):
+# pip install -e ".[ml]"
+#
+# Development & testing dependencies:
+# pip install -e ".[dev]"
