@@ -32,3 +32,6 @@ jobs:
 
       - name: Run unit tests
         run: pytest -v
+
+      - name: Run security benchmark regression gate
+        run: python -m benchmark.run_eval --mode core --fail-under-tpr 0.90 --max-fpr 0.01
