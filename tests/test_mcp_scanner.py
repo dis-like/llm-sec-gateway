@@ -150,10 +150,29 @@ def get_weather(city: str) -> str:
         encoding="utf-8",
     )
 
+    (tmp_path / "safe_regex.ts").write_text(
+        '''
+const DRIVE_RE = /^[A-Za-z]:/;
+export function parseDrive(input: string) {
+  return DRIVE_RE.exec(input);
+}
+'''.lstrip(),
+        encoding="utf-8",
+    )
+    (tmp_path / "__tests__").mkdir()
+    (tmp_path / "__tests__" / "fixture.test.ts").write_text(
+        'const p = "/etc/passwd";\n',
+        encoding="utf-8",
+    )
+
     report = scan_report(tmp_path)
-    assert report.files_scanned == 2
+    assert report.files_scanned == 3
     assert report.findings == []
     assert report.has_findings_at_or_above("low") is False
+    # Explicitly opting into --include-tests scans the test fixture directory
+    report_with_tests = scan_report(tmp_path, include_tests=True)
+    assert report_with_tests.files_scanned == 4
+    assert len(report_with_tests.findings) == 1
 
 
 def test_mcp_scanner_cli_formats_and_exit_codes(tmp_path: Path, capsys: object) -> None:

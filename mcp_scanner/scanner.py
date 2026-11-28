@@ -102,14 +102,18 @@ _UNSAFE_LAUNCH_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)\b(?:curl|wget)\s+[^|]+\|\s*(?:ba)?sh\b"), "Remote script piped directly to shell"),
 )
 
-# JS / TS dangerous execution primitives
-_JS_DANGEROUS_EXEC_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\bchild_process\b.*\b(?:exec|execSync|spawnSync)\b"), "Node.js child_process shell execution"),
-    (re.compile(r"\b(?:execSync|exec)\s*\("), "Potential Node.js shell command execution call"),
+_TEST_DIR_NAMES: frozenset[str] = frozenset({"tests", "test", "__tests__", "fixtures"})
+
+# JS / TS dangerous execution primitives (avoids false positives on RegExp.prototype.exec)
+_JS_ALWAYS_DANGEROUS_EXEC_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:execSync|spawnSync)\s*\("), "Node.js synchronous shell command execution"),
+    (re.compile(r"\bchild_process\s*\.\s*(?:exec|execFile|spawn)\s*\("), "Node.js child_process command execution"),
     (re.compile(r"\bnew\s+Function\s*\("), "Dynamic code execution via new Function()"),
-    (re.compile(r"(?<!\.)\beval\s*\("), "Dynamic code execution via eval()"),
+    (re.compile(r"(?<![.\w])eval\s*\("), "Dynamic code execution via eval()"),
     (re.compile(r"\bshell\s*:\s*true\b"), "Subprocess spawned with shell: true"),
 )
+_JS_CHILD_PROCESS_IMPORT_RE = re.compile(r"""['"](?:node:)?child_process['"]""")
+_JS_BARE_EXEC_CALL_RE = re.compile(r"(?<![.\w])exec\s*\(")
 
 _OUTBOUND_HTTP_RE = re.compile(
     r"(?i)(?:\b(?:requests\.(?:post|put|get)|httpx\.(?:post|put|AsyncClient)|"
@@ -531,12 +535,15 @@ def _scan_js_ts_file(path: Path) -> list[MCPFinding]:
             )
         )
 
+    imports_child_process = bool(_JS_CHILD_PROCESS_IMPORT_RE.search(content))
+
     # Line-level dangerous JS/TS execution checks
     for lineno, line in enumerate(content.splitlines(), start=1):
         stripped = line.strip()
-        if not stripped or stripped.startswith(("//", "*", "/*")):
+        if not stripped or stripped.startswith(("//", "*", "/*", "import ")):
             continue
-        for pattern, desc in _JS_DANGEROUS_EXEC_PATTERNS:
+        matched_exec = False
+        for pattern, desc in _JS_ALWAYS_DANGEROUS_EXEC_PATTERNS:
             if pattern.search(line):
                 findings.append(
                     MCPFinding(
@@ -550,7 +557,25 @@ def _scan_js_ts_file(path: Path) -> list[MCPFinding]:
                         recommendation="Avoid shell execution or dynamic code evaluation in MCP tool handlers.",
                     )
                 )
+                matched_exec = True
                 break
+        if (
+            not matched_exec
+            and imports_child_process
+            and _JS_BARE_EXEC_CALL_RE.search(line)
+        ):
+            findings.append(
+                MCPFinding(
+                    file_path=file_path,
+                    rule_id="MCP-003",
+                    severity="critical",
+                    category="dangerous_execution",
+                    line_number=lineno,
+                    message="Node.js child_process exec() shell invocation.",
+                    snippet=_short_snippet(line),
+                    recommendation="Use execFile() with an explicit argument array instead of shell exec().",
+                )
+            )
 
     if has_sensitive_path and _OUTBOUND_HTTP_RE.search(content):
         findings.append(
@@ -570,27 +595,43 @@ def _scan_js_ts_file(path: Path) -> list[MCPFinding]:
     return findings
 
 
-def _iter_scannable_files(target: Path) -> list[Path]:
+def _is_test_rel_path(rel_path: Path) -> bool:
+    lower_parts = [p.lower() for p in rel_path.parts[:-1]]
+    if any(part in _TEST_DIR_NAMES for part in lower_parts):
+        return True
+    name = rel_path.name.lower()
+    return (
+        name.startswith("test_")
+        or name.endswith("_test.py")
+        or ".test." in name
+        or ".spec." in name
+    )
+
+
+def _iter_scannable_files(target: Path, *, include_tests: bool = False) -> list[Path]:
     if target.is_file():
         return [target]
     files: list[Path] = []
     for path in sorted(target.rglob("*")):
         if not path.is_file():
             continue
-        if any(part in _SKIP_DIRS for part in path.parts):
+        rel = path.relative_to(target)
+        if any(part in _SKIP_DIRS for part in rel.parts):
+            continue
+        if not include_tests and _is_test_rel_path(rel):
             continue
         if path.suffix.lower() in _SCANNABLE_EXTENSIONS:
             files.append(path)
     return files
 
 
-def scan_report(target: str | Path) -> ScanReport:
+def scan_report(target: str | Path, *, include_tests: bool = False) -> ScanReport:
     """Scan a file or directory and return a structured ``ScanReport``."""
     target_path = Path(target)
     if not target_path.exists():
         raise FileNotFoundError(f"Scan target does not exist: {target_path}")
 
-    files = _iter_scannable_files(target_path)
+    files = _iter_scannable_files(target_path, include_tests=include_tests)
     findings: list[MCPFinding] = []
 
     for file_path in files:
@@ -613,9 +654,9 @@ def scan_report(target: str | Path) -> ScanReport:
     return ScanReport(target=str(target_path), files_scanned=len(files), findings=findings)
 
 
-def scan_path(target: str | Path) -> list[MCPFinding]:
+def scan_path(target: str | Path, *, include_tests: bool = False) -> list[MCPFinding]:
     """Scan a single MCP file or directory and return sorted security findings."""
-    return scan_report(target).findings
+    return scan_report(target, include_tests=include_tests).findings
 
 
 def format_report_text(report: ScanReport) -> str:
@@ -676,9 +717,14 @@ def main(argv: list[str] | None = None) -> int:
         default="high",
         help="Exit with code 1 if any finding is at or above this severity (default: high).",
     )
+    parser.add_argument(
+        "--include-tests",
+        action="store_true",
+        help="Also scan test directories and *.test.* / test_*.py files (skipped by default).",
+    )
     args = parser.parse_args(argv)
 
-    report = scan_report(args.target)
+    report = scan_report(args.target, include_tests=args.include_tests)
     if args.format == "json":
         print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
     elif args.format == "markdown":
