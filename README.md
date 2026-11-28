@@ -83,7 +83,7 @@ llm-sec-gateway/
 - [x] **阶段五（第 21–24 天）**：`aiosqlite` + `BackgroundTasks` 异步审计日志（含 `/v1/audit/logs`、`/v1/audit/summary`）与按 API Key 滑动窗口限流 / 输入长度守卫（HTTP 429）
 - [x] **阶段六（第 25–27 天）**：自建 200 条攻防测试集（150 攻击 + 50 正常边界）与量化评测报告（[docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)）
 - [x] **阶段七（第 28–30 天）**：Docker 多阶段非 root 容器化部署、CI Benchmark 回归门禁与开源文档打磨
-- [ ] **进阶扩展（第 31–40 天）**：MCP Server 静态安全扫描插件（Tool Poisoning / 敏感路径 / 危险命令检测）与开源生态实测
+- [x] **进阶扩展（第 31–40 天）**：MCP Server 静态安全扫描插件（`mcp_scanner`：Tool Poisoning / 敏感路径 / 危险命令 / 凭据外泄检测与 CLI）
 
 ---
 
@@ -142,6 +142,9 @@ curl http://127.0.0.1:8000/v1/audit/summary
 ruff check .
 pytest -v
 python -m benchmark.run_eval --mode both --report-out docs/BENCHMARK_REPORT.md
+
+# 6. 运行 MCP Server 静态安全扫描插件
+python -m mcp_scanner.scanner /path/to/mcp-server --format markdown --fail-on high
 ```
 
 ---
