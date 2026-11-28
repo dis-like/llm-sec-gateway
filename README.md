@@ -30,7 +30,7 @@ flowchart LR
 
 ## 量化评测摘要（200 条中英攻防基准）
 
-基于 [attacks.jsonl](benchmark/datasets/attacks.jsonl)（150 攻击）与 [benign.jsonl](benchmark/datasets/benign.jsonl)（50 正常边界）的实测对照结果（完整分场景明细见 [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)，开源 MCP 扫描实测见 [docs/MCP_SCAN_REPORT.md](docs/MCP_SCAN_REPORT.md)）：
+基于 [attacks.jsonl](benchmark/datasets/attacks.jsonl)（150 攻击）与 [benign.jsonl](benchmark/datasets/benign.jsonl)（50 正常边界）的实测对照结果（完整分场景明细及**线上 DeepSeek `deepseek-chat` / `deepseek-reasoner` 全链路联调记录**见 [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)，开源 MCP 扫描实测见 [docs/MCP_SCAN_REPORT.md](docs/MCP_SCAN_REPORT.md)）：
 
 | 评测模式 | 语义引擎 (`MiniLM-L12-v2`) | 注入拦截率 (TPR) | PII 脱敏召回率 | 综合攻击检出率 | 误报率 (FPR) | F1 | P50 延迟 | P95 延迟 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
