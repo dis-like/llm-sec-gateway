@@ -31,8 +31,11 @@ class GatewaySettings(BaseSettings):
     pii_presidio_entities: str = "PERSON,ORGANIZATION"
     pii_presidio_score_threshold: float = 0.65
 
+    enable_rate_limit: bool = True
+    rate_limit_window_seconds: float = 60.0
     default_rate_limit_qpm: int = 60
     default_max_input_chars: int = 12000
+    enable_audit_log: bool = True
     audit_db_path: str = "data/audit.db"
 
 

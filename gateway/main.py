@@ -7,12 +7,14 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, Query
 
+from gateway.audit_db import AuditDatabase
 from gateway.config import GatewaySettings, settings
 from gateway.proxy import router as proxy_router
 from guard_core.detector import EmbeddingBackend, PromptInjectionDetector
 from guard_core.pii_masker import PresidioBackend, StreamingPIIMasker
+from guard_core.rate_limiter import RateLimiter
 from guard_core.rule_loader import RuleLoader
 
 
@@ -23,12 +25,13 @@ def create_app(
     embedding_backend: EmbeddingBackend | None = None,
     pii_masker: StreamingPIIMasker | None = None,
     presidio_backend: PresidioBackend | None = None,
+    rate_limiter: RateLimiter | None = None,
+    audit_db: AuditDatabase | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI gateway application.
 
-    Accepting optional ``app_settings``, ``http_client``, ``detector``,
-    ``embedding_backend``, ``pii_masker``, and ``presidio_backend`` enables
-    clean dependency injection for unit tests without monkeypatching global state.
+    Accepting optional dependency overrides enables clean unit testing
+    without monkeypatching global state.
     """
     cfg = app_settings or settings
 
@@ -64,6 +67,31 @@ def create_app(
             )
         else:
             app.state.pii_masker = None
+
+        if rate_limiter is not None:
+            app.state.rate_limiter = rate_limiter
+        elif cfg.enable_rate_limit:
+            explicit_fields = cfg.model_fields_set
+            app.state.rate_limiter = RateLimiter(
+                default_qpm=cfg.default_rate_limit_qpm,
+                max_input_chars=cfg.default_max_input_chars,
+                window_seconds=cfg.rate_limit_window_seconds,
+                rule_loader=loader,
+                use_rules_qpm="default_rate_limit_qpm" not in explicit_fields,
+                use_rules_max_chars="default_max_input_chars" not in explicit_fields,
+            )
+        else:
+            app.state.rate_limiter = None
+
+        owns_audit_db = audit_db is None
+        active_audit_db: AuditDatabase | None = None
+        if audit_db is not None:
+            active_audit_db = audit_db
+            await active_audit_db.init_db()
+        elif cfg.enable_audit_log:
+            active_audit_db = AuditDatabase(cfg.audit_db_path)
+            await active_audit_db.init_db()
+        app.state.audit_db = active_audit_db
 
         owns_client = http_client is None
         client = http_client or httpx.AsyncClient(
@@ -101,11 +129,13 @@ def create_app(
                     pass
             if owns_client:
                 await client.aclose()
+            if owns_audit_db and active_audit_db is not None:
+                await active_audit_db.close()
 
     app = FastAPI(
         title="LLM Security Gateway",
         description="An OpenAI-compatible AI security firewall for Large Language Models.",
-        version="0.4.0",
+        version="0.5.0",
         lifespan=lifespan,
     )
 
@@ -114,6 +144,8 @@ def create_app(
         loader: RuleLoader | None = getattr(app.state, "rule_loader", None)
         active_detector: PromptInjectionDetector | None = getattr(app.state, "detector", None)
         active_masker: StreamingPIIMasker | None = getattr(app.state, "pii_masker", None)
+        active_limiter: RateLimiter | None = getattr(app.state, "rate_limiter", None)
+        active_audit: AuditDatabase | None = getattr(app.state, "audit_db", None)
         ruleset = loader.ruleset if loader is not None else None
         return {
             "status": "ok",
@@ -129,8 +161,33 @@ def create_app(
             "presidio_enabled": (
                 active_masker.presidio_enabled if active_masker is not None else False
             ),
+            "rate_limit_enabled": active_limiter is not None,
+            "audit_log_enabled": active_audit is not None,
             "rules_reload_count": loader.reload_count if loader is not None else 0,
         }
+
+    @app.get("/v1/audit/logs", tags=["Audit"])
+    async def list_audit_logs(
+        limit: int = Query(default=50, ge=1, le=500),
+        blocked_only: bool = Query(default=False),
+        client_id: str | None = Query(default=None),
+    ) -> dict[str, object]:
+        active_audit: AuditDatabase | None = getattr(app.state, "audit_db", None)
+        if active_audit is None:
+            return {"enabled": False, "count": 0, "items": []}
+        items = await active_audit.query_recent(
+            limit=limit,
+            client_id=client_id,
+            blocked_only=blocked_only,
+        )
+        return {"enabled": True, "count": len(items), "items": items}
+
+    @app.get("/v1/audit/summary", tags=["Audit"])
+    async def audit_summary() -> dict[str, object]:
+        active_audit: AuditDatabase | None = getattr(app.state, "audit_db", None)
+        if active_audit is None:
+            return {"enabled": False, "summary": {}}
+        return {"enabled": True, "summary": await active_audit.get_summary()}
 
     app.include_router(proxy_router)
     return app
