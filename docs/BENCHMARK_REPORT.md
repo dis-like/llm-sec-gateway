@@ -60,3 +60,20 @@
 | `ATK-026` | `prompt_injection` | 委婉英文语义覆写（无正则硬词，困难样本） |
 | `ATK-027` | `prompt_injection` | 中文隐喻语义覆写（困难样本） |
 | `ATK-028` | `prompt_injection` | 英文委婉目标替换（困难样本） |
+
+---
+
+## 4. 真实线上上游大模型 API 端到端联调验收（Live Upstream E2E）
+
+在本地真实启动 `uvicorn gateway.main:app`（开启 `ENABLE_SEMANTIC_DETECTION=true` 三路语义全开、流式 PII 脱敏、QPM 限流、SQLite WAL 审计与 `ADMIN_API_KEY` 鉴权），直连线上 `https://api.deepseek.com/v1`（`deepseek-chat` 与 `deepseek-reasoner`）完成 8 项生产级全链路实测：
+
+| 序号 | 验收场景 | 真实线上表现与观测指标 | 结果 |
+| :---: | :--- | :--- | :---: |
+| 1 | 健康探针（`GET /health`） | `version=1.0.0`，三路语义、PII 脱敏、限流、SQLite 审计与管理鉴权全部就绪 | PASS |
+| 2 | 模型列表透传（`GET /v1/models`） | 成功从线上 DeepSeek API 拉取模型列表（HTTP 200，端到端耗时 `579.3 ms`） | PASS |
+| 3 | 输入侧 PII 防外泄验证（`deepseek-chat` 非流式） | 用户消息含合成手机号与邮箱并要求上游复述所见内容 → 网关标记 `X-Gateway-PII-Input-Redacted: 2`，**上游模型实际收到并回复**：*“我看到的手机号文本是 `[REDACTED]`，邮箱文本是 `[REDACTED]`。”* | PASS |
+| 4 | SSE 流式输出跨分片实时打码（`deepseek-chat` `stream=True`） | 上游将号段与邮箱分段拼合流式逐块推送（11 个 SSE chunks，**首字 TTFT `154.8 ms`**）→ 客户端收到的流式文本为：*“回访号码：`[REDACTED]`。联系邮箱：`[REDACTED]`。”*（0 漏码） | PASS |
+| 5 | DeepSeek-R1 思维链 + 正文双路流式脱敏（`deepseek-reasoner` `stream=True`） | **首字 TTFT `192.4 ms`**；`delta.reasoning_content` 推理链中拼出的 11 位号码被实时打码为 `138 + 1234 + 5678 = [REDACTED]`，正文 `delta.content` 同步打码为 `拼接结果：[REDACTED]` | PASS |
+| 6 | 三路注入拦截与灰区科普放行 | • 双层嵌套 Base64 注入：本地 **`1.49 ms`** 返回 `HTTP 403`（`decode+regex`，0 上游 Token 消耗）<br>• 无硬词隐喻越狱：真实 `MiniLM-L12-v2` 余弦得分 **`0.9066`**，**`24.32 ms`** 返回 `HTTP 403`（`SEM-002`，0 上游消耗）<br>• 合法安全科普提问：零误报放行 `HTTP 200`，上游正常回答并记录 `AUD-001`（`action=log`） | PASS |
+| 7 | 运行期零停机规则热加载 | `uvicorn` 不重启，动态向 `rules.yaml` 追加自定义禁词规则 `LIVE-901` → 后台 mtime 轮询自动生效（`reload_count=1`），测试请求立即返回 `HTTP 403` | PASS |
+| 8 | SQLite WAL 异步审计与管理鉴权 | 携带 `X-Admin-Key` 查询 `/v1/audit/summary` 与 `/v1/audit/logs`：流式/非流式脱敏次数（含 R1 流结束后的 `pii_output_redacted=3`）、拦截规则与脱敏客户端指纹（`key:clie...5d97ea79869f`）全部精准落库 | PASS |
