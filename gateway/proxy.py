@@ -137,6 +137,30 @@ def _build_upstream_headers(
     return headers
 
 
+class _PayloadTooLargeError(Exception):
+    """Raised when incoming HTTP request body exceeds ``max_request_body_bytes``."""
+
+
+async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
+    """Stream request body in chunks and abort early if size exceeds ``max_bytes``."""
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > max_bytes:
+                raise _PayloadTooLargeError
+        except ValueError:
+            pass
+
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > max_bytes:
+            raise _PayloadTooLargeError
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def _validate_chat_payload(raw_body: bytes) -> tuple[dict[str, Any] | None, str | None]:
     if not raw_body:
         return None, "Request body must not be empty."
@@ -214,6 +238,50 @@ def _schedule_audit(
         background_tasks.add_task(audit_db.safe_write_record, record)
 
 
+@router.get("/v1/models")
+async def list_models_proxy(request: Request) -> Response:
+    """Pass-through OpenAI ``GET /v1/models`` so third-party UIs/SDKs can probe models."""
+    request_id = request.headers.get("x-request-id") or f"gw-{uuid.uuid4().hex[:12]}"
+    cfg: GatewaySettings = request.app.state.settings
+    client: httpx.AsyncClient = request.app.state.http_client
+
+    upstream_url = _build_upstream_url(cfg.upstream_base_url, "/models")
+    upstream_headers = _build_upstream_headers(
+        request,
+        cfg,
+        is_stream=False,
+        request_id=request_id,
+    )
+    upstream_headers.pop("Content-Type", None)
+
+    try:
+        upstream_resp = await client.get(upstream_url, headers=upstream_headers)
+    except httpx.TimeoutException:
+        return _openai_error(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            message="Upstream LLM API timed out while listing models.",
+            error_type="upstream_timeout",
+            code="gateway_timeout",
+            request_id=request_id,
+        )
+    except httpx.RequestError as exc:
+        return _openai_error(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            message=f"Failed to reach upstream LLM API: {exc.__class__.__name__}.",
+            error_type="upstream_connection_error",
+            code="bad_gateway",
+            request_id=request_id,
+        )
+
+    media_type = upstream_resp.headers.get("content-type", "application/json")
+    return Response(
+        content=upstream_resp.content,
+        status_code=upstream_resp.status_code,
+        media_type=media_type,
+        headers={"X-Request-ID": request_id},
+    )
+
+
 @router.post("/v1/chat/completions")
 async def chat_completions_proxy(
     request: Request,
@@ -222,7 +290,51 @@ async def chat_completions_proxy(
     """Rate-limit, inspect, redact PII, proxy, and audit ``/v1/chat/completions``."""
     gateway_start = time.perf_counter()
     request_id = request.headers.get("x-request-id") or f"gw-{uuid.uuid4().hex[:12]}"
-    raw_body = await request.body()
+    cfg: GatewaySettings = request.app.state.settings
+    audit_db: AuditDatabase | None = getattr(request.app.state, "audit_db", None)
+
+    client_id = extract_client_id(
+        authorization=request.headers.get("authorization"),
+        x_api_key=request.headers.get("x-api-key"),
+        x_forwarded_for=request.headers.get("x-forwarded-for"),
+        client_host=request.client.host if request.client else None,
+        trust_proxy_headers=cfg.trust_proxy_headers,
+    )
+
+    try:
+        raw_body = await _read_bounded_body(request, cfg.max_request_body_bytes)
+    except _PayloadTooLargeError:
+        overhead_ms = (time.perf_counter() - gateway_start) * 1000.0
+        reason = (
+            f"Request body exceeds maximum allowed size ({cfg.max_request_body_bytes} bytes)."
+        )
+        _schedule_audit(
+            background_tasks,
+            audit_db,
+            AuditRecord(
+                timestamp=datetime.now(UTC),
+                request_id=request_id,
+                client_id=client_id,
+                action="rate_limited",
+                blocked=True,
+                matched_rule_ids=["RL-BODY"],
+                risk_level="medium",
+                detect_stage="body_guard",
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                gateway_overhead_ms=overhead_ms,
+                estimated_tokens=0,
+                reason=reason,
+            ),
+        )
+        return _openai_error(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            message=reason,
+            error_type="invalid_request_error",
+            code="payload_too_large",
+            request_id=request_id,
+            extra_headers={"X-Gateway-Action": "rate_limited", "X-Gateway-Rules": "RL-BODY"},
+            background=background_tasks,
+        )
 
     payload, validation_error = _validate_chat_payload(raw_body)
     if validation_error is not None or payload is None:
@@ -234,18 +346,11 @@ async def chat_completions_proxy(
             request_id=request_id,
         )
 
-    client_id = extract_client_id(
-        authorization=request.headers.get("authorization"),
-        x_api_key=request.headers.get("x-api-key"),
-        x_forwarded_for=request.headers.get("x-forwarded-for"),
-        client_host=request.client.host if request.client else None,
-    )
     model_name = str(payload.get("model", ""))
     is_stream = bool(payload.get("stream", False))
     input_chars = calculate_payload_input_chars(payload)
     est_tokens = estimate_tokens(input_chars)
 
-    audit_db: AuditDatabase | None = getattr(request.app.state, "audit_db", None)
     rate_limiter: RateLimiter | None = getattr(request.app.state, "rate_limiter", None)
 
     # Phase 5: Per-API-Key QPM & max input length guard (HTTP 429)

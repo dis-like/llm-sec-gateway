@@ -5,9 +5,10 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import httpx
 import pytest
-from fastapi.testclient import TestClient
 
+from gateway.config import GatewaySettings
 from gateway.main import create_app
 from guard_core.rule_loader import RuleLoader, RuleSet
 
@@ -67,7 +68,6 @@ def test_rule_loader_detects_mtime_change(tmp_path: Path) -> None:
 
     updated_content = rules_copy.read_text(encoding="utf-8").replace('version: "1.0"', 'version: "1.1"')
     rules_copy.write_text(updated_content, encoding="utf-8")
-    # Explicitly bump mtime to avoid same-second filesystem granularity issues
     new_mtime = os.path.getmtime(rules_copy) + 2.0
     os.utime(rules_copy, (new_mtime, new_mtime))
 
@@ -75,12 +75,20 @@ def test_rule_loader_detects_mtime_change(tmp_path: Path) -> None:
     assert loader.ruleset.version == "1.1"
 
 
-def test_health_endpoint() -> None:
-    app = create_app()
-    with TestClient(app) as client:
-        resp = client.get("/health")
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["status"] == "ok"
-        assert body["rules_loaded"] >= 6
-        assert body["pii_rules_loaded"] >= 4
+async def test_health_endpoint(tmp_path: Path) -> None:
+    cfg = GatewaySettings(
+        rules_file_path=str(RULES_FILE),
+        rules_reload_interval_seconds=0.0,
+        audit_db_path=str(tmp_path / "health_test.db"),
+    )
+    app = create_app(app_settings=cfg)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.get("/health")
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["status"] == "ok"
+            assert body["version"] == "1.0.0"
+            assert body["rules_loaded"] >= 6
+            assert body["pii_rules_loaded"] >= 4

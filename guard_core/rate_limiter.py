@@ -5,6 +5,8 @@ Capabilities:
 - Maximum input character length enforcement across plain & multimodal messages (TM-008 / RL-LEN)
 - Hot-reload integration with ``config/rules.yaml`` ``rate_limit`` section
 - Privacy-preserving client API key fingerprinting for rate-limit & audit isolation
+- Spoof-resistant IP fallback (``trust_proxy_headers=False`` by default at the gateway edge)
+- Bounded client bucket table (``max_tracked_clients``) to prevent memory-exhaustion DoS
 - Standardized HTTP 429 metadata (``Retry-After``, ``X-RateLimit-*``)
 """
 
@@ -36,8 +38,13 @@ def extract_client_id(
     x_api_key: str | None = None,
     x_forwarded_for: str | None = None,
     client_host: str | None = None,
+    trust_proxy_headers: bool = True,
 ) -> str:
-    """Resolve a stable client identifier from request auth headers or IP fallback."""
+    """Resolve a stable client identifier from request auth headers or IP fallback.
+
+    Note: The gateway proxy explicitly passes ``trust_proxy_headers=cfg.trust_proxy_headers``
+    (which defaults to ``False``) so untrusted direct clients cannot spoof ``X-Forwarded-For``.
+    """
     if authorization:
         auth = authorization.strip()
         if auth.lower().startswith("bearer "):
@@ -50,7 +57,7 @@ def extract_client_id(
     if x_api_key and x_api_key.strip():
         return fingerprint_api_key(x_api_key)
 
-    if x_forwarded_for and x_forwarded_for.strip():
+    if trust_proxy_headers and x_forwarded_for and x_forwarded_for.strip():
         first_ip = x_forwarded_for.split(",")[0].strip()
         if first_ip:
             return f"ip:{first_ip}"
@@ -103,6 +110,7 @@ class RateLimiter:
         max_input_chars: int = 12000,
         *,
         window_seconds: float = 60.0,
+        max_tracked_clients: int = 10000,
         rule_loader: RuleLoader | None = None,
         use_rules_qpm: bool = False,
         use_rules_max_chars: bool = False,
@@ -112,6 +120,7 @@ class RateLimiter:
         self.default_qpm = max(1, int(default_qpm))
         self.max_input_chars = max(1, int(max_input_chars))
         self.window_seconds = max(1.0, float(window_seconds))
+        self.max_tracked_clients = max(16, int(max_tracked_clients))
         self._rule_loader = rule_loader
         self._use_rules_qpm = use_rules_qpm
         self._use_rules_max_chars = use_rules_max_chars
@@ -121,6 +130,11 @@ class RateLimiter:
         self._lock = threading.Lock()
         self._buckets: dict[str, deque[float]] = {}
         self._last_gc_ts: float = self._clock()
+
+    @property
+    def tracked_clients_count(self) -> int:
+        with self._lock:
+            return len(self._buckets)
 
     def _effective_limits(self, api_key: str) -> tuple[int, int]:
         qpm = self.default_qpm
@@ -138,8 +152,8 @@ class RateLimiter:
 
         return qpm, max_chars
 
-    def _maybe_gc_buckets(self, now: float) -> None:
-        if (now - self._last_gc_ts) < self.window_seconds:
+    def _maybe_gc_buckets(self, now: float, *, force: bool = False) -> None:
+        if not force and (now - self._last_gc_ts) < self.window_seconds:
             return
         self._last_gc_ts = now
         cutoff = now - self.window_seconds
@@ -150,6 +164,14 @@ class RateLimiter:
         ]
         for key in stale_keys:
             self._buckets.pop(key, None)
+
+    def _enforce_bucket_cap(self, now: float) -> None:
+        if len(self._buckets) < self.max_tracked_clients:
+            return
+        self._maybe_gc_buckets(now, force=True)
+        while len(self._buckets) >= self.max_tracked_clients:
+            oldest_key = next(iter(self._buckets))
+            self._buckets.pop(oldest_key, None)
 
     def check(self, api_key: str, input_chars: int) -> RateLimitResult:
         """Enforce max input size and per-key sliding-window QPM limit."""
@@ -179,6 +201,7 @@ class RateLimiter:
             self._maybe_gc_buckets(now)
             bucket = self._buckets.get(client_key)
             if bucket is None:
+                self._enforce_bucket_cap(now)
                 bucket = deque()
                 self._buckets[client_key] = bucket
 

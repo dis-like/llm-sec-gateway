@@ -88,6 +88,9 @@ class MicrosoftPresidioBackend:
                 return self._analyzer
             try:
                 from presidio_analyzer import AnalyzerEngine  # type: ignore[import-not-found]
+                from presidio_analyzer.nlp_engine import (  # type: ignore[import-not-found]
+                    NlpEngineProvider,
+                )
             except ImportError as exc:
                 raise PresidioUnavailableError(
                     "presidio-analyzer is not installed. "
@@ -95,7 +98,24 @@ class MicrosoftPresidioBackend:
                 ) from exc
 
             try:
-                self._analyzer = AnalyzerEngine()
+                import spacy.util  # type: ignore[import-not-found]
+
+                selected_model: str | None = None
+                for candidate_model in ("en_core_web_lg", "en_core_web_md", "en_core_web_sm"):
+                    if spacy.util.is_package(candidate_model):
+                        selected_model = candidate_model
+                        break
+
+                if selected_model is not None:
+                    provider = NlpEngineProvider(
+                        nlp_configuration={
+                            "nlp_engine_name": "spacy",
+                            "models": [{"lang_code": self.language, "model_name": selected_model}],
+                        }
+                    )
+                    self._analyzer = AnalyzerEngine(nlp_engine=provider.create_engine())
+                else:
+                    self._analyzer = AnalyzerEngine()
             except Exception as exc:
                 raise PresidioUnavailableError(
                     f"Failed to initialize Presidio AnalyzerEngine: {exc}"
@@ -544,39 +564,42 @@ class TextStreamPIISession:
 
 
 class SSEStreamPIISession:
-    """Line-oriented OpenAI SSE redactor that only mutates ``choices[].delta.content``."""
+    """Line-oriented OpenAI SSE redactor for ``delta.content`` & ``delta.reasoning_content``."""
+
+    _STREAM_TEXT_FIELDS: tuple[str, ...] = ("reasoning_content", "content")
 
     def __init__(self, masker: StreamingPIIMasker) -> None:
         self._masker = masker
-        self._choice_sessions: dict[int, TextStreamPIISession] = {}
+        self._field_sessions: dict[tuple[int, str], TextStreamPIISession] = {}
         self._last_template: dict[int, dict[str, Any]] = {}
         self._pending_role: dict[int, str] = {}
 
     @property
     def total_redacted(self) -> int:
-        return sum(s.total_redacted for s in self._choice_sessions.values())
+        return sum(s.total_redacted for s in self._field_sessions.values())
 
     @property
     def matched_rule_ids(self) -> list[str]:
         ids: list[str] = []
-        for session in self._choice_sessions.values():
+        for session in self._field_sessions.values():
             for rid in session.matched_rule_ids:
                 if rid not in ids:
                     ids.append(rid)
         return ids
 
-    def _get_choice_session(self, choice_index: int) -> TextStreamPIISession:
-        session = self._choice_sessions.get(choice_index)
+    def _get_field_session(self, choice_index: int, field_name: str) -> TextStreamPIISession:
+        key = (choice_index, field_name)
+        session = self._field_sessions.get(key)
         if session is None:
             session = self._masker.create_stream_session()
-            self._choice_sessions[choice_index] = session
+            self._field_sessions[key] = session
         return session
 
     def _build_sse_frame(
         self,
         template: dict[str, Any],
         choice_index: int,
-        content: str,
+        field_values: dict[str, str],
         *,
         extra_delta: dict[str, Any] | None = None,
         finish_reason: Any = None,
@@ -588,8 +611,10 @@ class SSEStreamPIISession:
             delta["role"] = pending_role
         if extra_delta:
             delta.update(extra_delta)
-        if content:
-            delta["content"] = content
+        for fname in self._STREAM_TEXT_FIELDS:
+            val = field_values.get(fname)
+            if val:
+                delta[fname] = val
 
         frame["choices"] = [
             {
@@ -600,14 +625,29 @@ class SSEStreamPIISession:
         ]
         return f"data: {json.dumps(frame, ensure_ascii=False, separators=(',', ':'))}"
 
-    def flush_all(self) -> list[str]:
-        """Flush any buffered text across all choices as SSE ``data: ...`` lines."""
+    def _flush_choice_fields(
+        self,
+        choice_index: int,
+        *,
+        fields: tuple[str, ...] = _STREAM_TEXT_FIELDS,
+    ) -> list[str]:
         emitted: list[str] = []
-        for choice_index, session in self._choice_sessions.items():
+        template = self._last_template.get(choice_index, {"object": "chat.completion.chunk"})
+        for fname in fields:
+            session = self._field_sessions.get((choice_index, fname))
+            if session is None:
+                continue
             remaining = session.flush()
             if remaining:
-                template = self._last_template.get(choice_index, {"object": "chat.completion.chunk"})
-                emitted.append(self._build_sse_frame(template, choice_index, remaining))
+                emitted.append(self._build_sse_frame(template, choice_index, {fname: remaining}))
+        return emitted
+
+    def flush_all(self) -> list[str]:
+        """Flush any buffered text across all choices and stream fields as SSE lines."""
+        choice_indices = sorted({idx for idx, _ in self._field_sessions})
+        emitted: list[str] = []
+        for choice_index in choice_indices:
+            emitted.extend(self._flush_choice_fields(choice_index))
         return emitted
 
     def process_line(self, line: str) -> list[str]:
@@ -648,44 +688,74 @@ class SSEStreamPIISession:
             return [line]
 
         choice_index = int(choice.get("index", 0))
-        content = delta.get("content")
         finish_reason = choice.get("finish_reason")
 
         # Keep template envelope (id, object, created, model, system_fingerprint, etc.)
         template = {k: v for k, v in event.items() if k != "choices"}
         self._last_template[choice_index] = template
 
-        # If this chunk has no string content (e.g., role-only, tool_calls, finish_reason)
-        if not isinstance(content, str) or content == "":
+        active_inputs: dict[str, str] = {}
+        for fname in self._STREAM_TEXT_FIELDS:
+            raw_val = delta.get(fname)
+            if isinstance(raw_val, str) and raw_val != "":
+                active_inputs[fname] = raw_val
+
+        # If this chunk has no streamable text (e.g., role-only, tool_calls, finish_reason)
+        if not active_inputs:
             if finish_reason is not None:
-                session = self._choice_sessions.get(choice_index)
-                remaining = session.flush() if session is not None else ""
-                if remaining:
-                    flushed_frame = self._build_sse_frame(template, choice_index, remaining)
-                    return [flushed_frame, "", line]
+                flushed_frames = self._flush_choice_fields(choice_index)
+                if flushed_frames:
+                    out_lines: list[str] = []
+                    for frame in flushed_frames:
+                        out_lines.append(frame)
+                        out_lines.append("")
+                    out_lines.append(line)
+                    return out_lines
             return [line]
 
-        session = self._get_choice_session(choice_index)
-        extra_delta = {k: v for k, v in delta.items() if k != "content"}
+        out_frames: list[str] = []
+        # When transitioning from reasoning_content to content, flush buffered reasoning tail first
+        if "content" in active_inputs and "reasoning_content" not in active_inputs:
+            for frame in self._flush_choice_fields(choice_index, fields=("reasoning_content",)):
+                out_frames.append(frame)
+                out_frames.append("")
+
+        extra_delta = {
+            k: v for k, v in delta.items() if k not in self._STREAM_TEXT_FIELDS
+        }
         if "role" in extra_delta:
             self._pending_role[choice_index] = str(extra_delta.pop("role"))
 
-        emitted_text = session.feed(content)
+        emitted_fields: dict[str, str] = {}
+        for fname, chunk_text in active_inputs.items():
+            session = self._get_field_session(choice_index, fname)
+            piece = session.feed(chunk_text)
+            if finish_reason is not None:
+                piece += session.flush()
+            if piece:
+                emitted_fields[fname] = piece
 
-        # If finish_reason is on the same chunk, flush remaining immediately
+        # If finish_reason is on the same chunk, ensure any other buffered field also flushes
         if finish_reason is not None:
-            emitted_text += session.flush()
+            for fname in self._STREAM_TEXT_FIELDS:
+                if fname in active_inputs:
+                    continue
+                other_session = self._field_sessions.get((choice_index, fname))
+                if other_session is not None:
+                    rem = other_session.flush()
+                    if rem:
+                        emitted_fields[fname] = rem
 
-        if not emitted_text and not extra_delta and finish_reason is None:
-            # Entire content is currently held in the sliding window waiting for boundary
-            return []
+        if not emitted_fields and not extra_delta and finish_reason is None:
+            return out_frames
 
-        return [
+        out_frames.append(
             self._build_sse_frame(
                 template,
                 choice_index,
-                emitted_text,
+                emitted_fields,
                 extra_delta=extra_delta or None,
                 finish_reason=finish_reason,
             )
-        ]
+        )
+        return out_frames
