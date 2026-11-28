@@ -61,7 +61,7 @@ llm-sec-gateway/
 - [x] **阶段二（第 4–8 天）**：FastAPI + `httpx.AsyncClient` 异步流式反向代理骨架（普通响应 + SSE 打字机透传）
 - [x] **阶段三（第 9–15 天）**：三路注入检测引擎（Unicode/URL/Hex/嵌套 Base64 解码 + 正则/关键词短路匹配 + 可选多语言 Embedding 语义相似度）与后台 mtime 规则热加载
 - [x] **阶段四（第 16–20 天）**：SSE 流式敏感信息（PII）滑动窗口实时打码（身份证 ISO 7064 校验、跨分片防截断）+ 非流式 Microsoft Presidio 实体识别
-- [ ] **阶段五（第 21–24 天）**：`aiosqlite` + `BackgroundTasks` 异步审计日志与按 API Key 限流（HTTP 429）
+- [x] **阶段五（第 21–24 天）**：`aiosqlite` + `BackgroundTasks` 异步审计日志（含 `/v1/audit/logs`、`/v1/audit/summary`）与按 API Key 滑动窗口限流 / 输入长度守卫（HTTP 429）
 - [ ] **阶段六（第 25–27 天）**：自建 200 条攻防测试集（150 攻击 + 50 正常边界）与量化评测报告（TPR / FPR / P95 延迟）
 - [ ] **阶段七（第 28–30 天）**：Docker 容器化部署、完整单测覆盖与开源文档打磨
 - [ ] **进阶扩展（第 31–40 天）**：MCP Server 静态安全扫描插件（Tool Poisoning / 敏感路径 / 危险命令检测）与开源生态实测

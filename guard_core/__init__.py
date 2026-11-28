@@ -19,6 +19,13 @@ from guard_core.pii_masker import (
     TextStreamPIISession,
     is_valid_cn_id,
 )
+from guard_core.rate_limiter import (
+    RateLimiter,
+    RateLimitResult,
+    calculate_payload_input_chars,
+    extract_client_id,
+    fingerprint_api_key,
+)
 from guard_core.rule_loader import RuleLoader, RuleSet, SecurityRule, SemanticRule
 
 __all__ = [
@@ -30,6 +37,8 @@ __all__ = [
     "PresidioBackend",
     "PresidioUnavailableError",
     "PromptInjectionDetector",
+    "RateLimitResult",
+    "RateLimiter",
     "RuleLoader",
     "RuleSet",
     "SSEStreamPIISession",
@@ -38,7 +47,10 @@ __all__ = [
     "SentenceTransformerBackend",
     "StreamingPIIMasker",
     "TextStreamPIISession",
+    "calculate_payload_input_chars",
     "deobfuscate_text",
+    "extract_client_id",
     "extract_inspectable_texts",
+    "fingerprint_api_key",
     "is_valid_cn_id",
 ]

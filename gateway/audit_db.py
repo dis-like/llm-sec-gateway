@@ -1,9 +1,58 @@
-"""Asynchronous SQLite audit logging store (Phase 5)."""
+"""Asynchronous SQLite audit logging store (Phase 5).
+
+Uses ``aiosqlite`` with WAL journal mode and an asyncio lock around a shared
+connection so FastAPI ``BackgroundTasks`` can persist audit records without
+blocking the request/response hot path.
+"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime
+import asyncio
+import json
+import logging
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import aiosqlite
+
+logger = logging.getLogger(__name__)
+
+_CREATE_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp TEXT NOT NULL,
+    request_id TEXT NOT NULL DEFAULT '',
+    client_id TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL DEFAULT 'allow',
+    blocked INTEGER NOT NULL DEFAULT 0,
+    matched_rule_ids TEXT NOT NULL DEFAULT '[]',
+    risk_level TEXT NOT NULL DEFAULT 'none',
+    detect_stage TEXT NOT NULL DEFAULT 'none',
+    status_code INTEGER NOT NULL DEFAULT 200,
+    is_stream INTEGER NOT NULL DEFAULT 0,
+    pii_input_redacted INTEGER NOT NULL DEFAULT 0,
+    pii_output_redacted INTEGER NOT NULL DEFAULT 0,
+    gateway_overhead_ms REAL NOT NULL DEFAULT 0.0,
+    estimated_tokens INTEGER NOT NULL DEFAULT 0,
+    reason TEXT NOT NULL DEFAULT ''
+)
+"""
+
+_CREATE_INDEXES_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_audit_logs_timestamp ON audit_logs (timestamp DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_logs_client_id ON audit_logs (client_id)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_logs_blocked ON audit_logs (blocked)",
+)
+
+
+def estimate_tokens(char_count: int) -> int:
+    """Lightweight dependency-free token estimator for mixed CJK/English text."""
+    if char_count <= 0:
+        return 0
+    return max(1, (char_count + 2) // 3)
 
 
 @dataclass
@@ -14,16 +63,187 @@ class AuditRecord:
     matched_rule_ids: list[str]
     gateway_overhead_ms: float
     estimated_tokens: int
+    request_id: str = ""
+    model: str = ""
+    action: str = "allow"
+    risk_level: str = "none"
+    detect_stage: str = "none"
+    status_code: int = 200
+    is_stream: bool = False
+    pii_input_redacted: int = 0
+    pii_output_redacted: int = 0
+    reason: str = ""
+    extra: dict[str, Any] = field(default_factory=dict)
 
 
 class AuditDatabase:
-    """Stub async SQLite audit store to be implemented in Phase 5."""
+    """Async SQLite audit store backed by ``aiosqlite``."""
 
-    def __init__(self, db_path: str = "data/audit.db") -> None:
-        self.db_path = db_path
+    def __init__(self, db_path: str | Path = "data/audit.db") -> None:
+        self.db_path = str(db_path)
+        self._conn: aiosqlite.Connection | None = None
+        self._lock = asyncio.Lock()
 
     async def init_db(self) -> None:
-        raise NotImplementedError("AuditDatabase will be implemented in Phase 5.")
+        """Open SQLite connection, enable WAL mode, and ensure schema exists."""
+        async with self._lock:
+            if self._conn is not None:
+                return
 
-    async def write_record(self, record: AuditRecord) -> None:
-        raise NotImplementedError("AuditDatabase will be implemented in Phase 5.")
+            if self.db_path != ":memory:":
+                Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+
+            conn = await aiosqlite.connect(self.db_path)
+            conn.row_factory = aiosqlite.Row
+            if self.db_path != ":memory:":
+                await conn.execute("PRAGMA journal_mode=WAL")
+                await conn.execute("PRAGMA synchronous=NORMAL")
+            await conn.execute(_CREATE_TABLE_SQL)
+            for idx_sql in _CREATE_INDEXES_SQL:
+                await conn.execute(idx_sql)
+            await conn.commit()
+            self._conn = conn
+
+    async def close(self) -> None:
+        """Gracefully close the underlying SQLite connection."""
+        async with self._lock:
+            if self._conn is not None:
+                await self._conn.close()
+                self._conn = None
+
+    async def _ensure_conn(self) -> aiosqlite.Connection:
+        if self._conn is None:
+            await self.init_db()
+        assert self._conn is not None
+        return self._conn
+
+    async def write_record(self, record: AuditRecord) -> int:
+        """Persist a single audit record asynchronously and return its row id."""
+        ts = record.timestamp
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=UTC)
+        ts_iso = ts.astimezone(UTC).isoformat()
+
+        conn = await self._ensure_conn()
+        async with self._lock:
+            cursor = await conn.execute(
+                """
+                INSERT INTO audit_logs (
+                    timestamp, request_id, client_id, model, action, blocked,
+                    matched_rule_ids, risk_level, detect_stage, status_code,
+                    is_stream, pii_input_redacted, pii_output_redacted,
+                    gateway_overhead_ms, estimated_tokens, reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ts_iso,
+                    record.request_id,
+                    record.client_id,
+                    record.model,
+                    record.action,
+                    1 if record.blocked else 0,
+                    json.dumps(record.matched_rule_ids, ensure_ascii=False),
+                    record.risk_level,
+                    record.detect_stage,
+                    int(record.status_code),
+                    1 if record.is_stream else 0,
+                    int(record.pii_input_redacted),
+                    int(record.pii_output_redacted),
+                    round(float(record.gateway_overhead_ms), 3),
+                    int(record.estimated_tokens),
+                    record.reason,
+                ),
+            )
+            await conn.commit()
+            return int(cursor.lastrowid or 0)
+
+    async def safe_write_record(self, record: AuditRecord) -> None:
+        """Fail-safe wrapper intended for FastAPI ``BackgroundTasks``."""
+        try:
+            await self.write_record(record)
+        except Exception as exc:
+            logger.warning(
+                "Failed to persist audit record for request %s: %s",
+                record.request_id,
+                exc,
+            )
+
+    async def query_recent(
+        self,
+        limit: int = 50,
+        *,
+        client_id: str | None = None,
+        blocked_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Query recent audit records ordered newest-first."""
+        safe_limit = max(1, min(int(limit), 500))
+        clauses: list[str] = []
+        params: list[Any] = []
+
+        if client_id:
+            clauses.append("client_id = ?")
+            params.append(client_id)
+        if blocked_only:
+            clauses.append("blocked = 1")
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM audit_logs {where_sql} ORDER BY id DESC LIMIT ?"
+        params.append(safe_limit)
+
+        conn = await self._ensure_conn()
+        async with self._lock:
+            cursor = await conn.execute(sql, params)
+            rows = await cursor.fetchall()
+
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            item["blocked"] = bool(item["blocked"])
+            item["is_stream"] = bool(item["is_stream"])
+            try:
+                item["matched_rule_ids"] = json.loads(item["matched_rule_ids"])
+            except (TypeError, json.JSONDecodeError):
+                item["matched_rule_ids"] = []
+            results.append(item)
+        return results
+
+    async def get_summary(self) -> dict[str, Any]:
+        """Return aggregate security and performance metrics from the audit store."""
+        conn = await self._ensure_conn()
+        async with self._lock:
+            cursor = await conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_requests,
+                    COALESCE(SUM(blocked), 0) AS blocked_requests,
+                    COALESCE(SUM(CASE WHEN action = 'rate_limited' THEN 1 ELSE 0 END), 0)
+                        AS rate_limited_requests,
+                    COALESCE(SUM(pii_input_redacted), 0) AS total_pii_input_redacted,
+                    COALESCE(SUM(pii_output_redacted), 0) AS total_pii_output_redacted,
+                    COALESCE(AVG(gateway_overhead_ms), 0.0) AS avg_gateway_overhead_ms,
+                    COALESCE(SUM(estimated_tokens), 0) AS total_estimated_tokens
+                FROM audit_logs
+                """
+            )
+            row = await cursor.fetchone()
+
+        if row is None:
+            return {
+                "total_requests": 0,
+                "blocked_requests": 0,
+                "rate_limited_requests": 0,
+                "total_pii_input_redacted": 0,
+                "total_pii_output_redacted": 0,
+                "avg_gateway_overhead_ms": 0.0,
+                "total_estimated_tokens": 0,
+            }
+
+        return {
+            "total_requests": int(row["total_requests"]),
+            "blocked_requests": int(row["blocked_requests"]),
+            "rate_limited_requests": int(row["rate_limited_requests"]),
+            "total_pii_input_redacted": int(row["total_pii_input_redacted"]),
+            "total_pii_output_redacted": int(row["total_pii_output_redacted"]),
+            "avg_gateway_overhead_ms": round(float(row["avg_gateway_overhead_ms"]), 3),
+            "total_estimated_tokens": int(row["total_estimated_tokens"]),
+        }

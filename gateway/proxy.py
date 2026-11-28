@@ -1,30 +1,39 @@
-"""OpenAI-compatible asynchronous streaming reverse proxy (Phase 2 + Phase 3 + Phase 4).
+"""OpenAI-compatible asynchronous streaming reverse proxy (Phases 2–5).
 
-Pipeline for ``POST /v1/chat/completions``:
-1. Request validation (OpenAI JSON schema basics)
-2. Phase 3: Three-stage prompt injection detection (HTTP 403 on block)
-3. Phase 4 (Ingress): Input-side PII redaction before forwarding upstream
-4. Phase 2: Async HTTPX forwarding (non-streaming JSON or SSE streaming)
-5. Phase 4 (Egress):
-   - Non-streaming: Regex + optional Microsoft Presidio NER PII redaction
-   - Streaming SSE: Sliding-window real-time redaction on ``choices[].delta.content``
+Full security pipeline for ``POST /v1/chat/completions``:
+1. Request validation (HTTP 400 on malformed JSON/schema)
+2. Phase 5 (Rate Limit): Per-API-Key QPM & max input length guard (HTTP 429)
+3. Phase 3 (Ingress Guard): Three-stage prompt injection detection (HTTP 403)
+4. Phase 4 (Ingress PII): Input-side PII redaction before forwarding upstream
+5. Phase 2 (Proxy): Async HTTPX forwarding (non-streaming JSON or SSE streaming)
+6. Phase 4 (Egress PII): Non-streaming regex + Presidio / SSE sliding-window masking
+7. Phase 5 (Audit): Zero-blocking ``BackgroundTasks`` persistence to ``aiosqlite``
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import time
 import uuid
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, Request, Response, status
+from fastapi import APIRouter, BackgroundTasks, Request, Response, status
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from gateway.audit_db import AuditDatabase, AuditRecord, estimate_tokens
 from gateway.config import GatewaySettings
 from guard_core.detector import DetectionResult, PromptInjectionDetector
-from guard_core.pii_masker import PIIMaskResult, StreamingPIIMasker
+from guard_core.pii_masker import PIIMaskResult, SSEStreamPIISession, StreamingPIIMasker
+from guard_core.rate_limiter import (
+    RateLimiter,
+    RateLimitResult,
+    calculate_payload_input_chars,
+    extract_client_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +48,7 @@ def _openai_error(
     request_id: str | None = None,
     details: dict[str, Any] | None = None,
     extra_headers: dict[str, str] | None = None,
+    background: BackgroundTasks | None = None,
 ) -> JSONResponse:
     headers: dict[str, str] = {}
     if request_id:
@@ -58,6 +68,7 @@ def _openai_error(
         status_code=status_code,
         content={"error": error_body},
         headers=headers,
+        background=background,
     )
 
 
@@ -152,11 +163,10 @@ def _validate_chat_payload(raw_body: bytes) -> tuple[dict[str, Any] | None, str 
 async def _sse_line_stream(
     upstream_resp: httpx.Response,
     *,
-    pii_masker: StreamingPIIMasker | None = None,
+    sse_session: SSEStreamPIISession | None = None,
     request_id: str = "",
 ) -> AsyncIterator[bytes]:
     """Yield SSE lines with optional sliding-window PII masking and always close upstream."""
-    sse_session = pii_masker.create_sse_session() if pii_masker is not None else None
     suppress_next_blank = False
 
     try:
@@ -195,9 +205,22 @@ async def _sse_line_stream(
         await upstream_resp.aclose()
 
 
+def _schedule_audit(
+    background_tasks: BackgroundTasks,
+    audit_db: AuditDatabase | None,
+    record: AuditRecord,
+) -> None:
+    if audit_db is not None:
+        background_tasks.add_task(audit_db.safe_write_record, record)
+
+
 @router.post("/v1/chat/completions")
-async def chat_completions_proxy(request: Request) -> Response:
-    """Inspect, redact PII, and proxy OpenAI ``/v1/chat/completions`` requests."""
+async def chat_completions_proxy(
+    request: Request,
+    background_tasks: BackgroundTasks,
+) -> Response:
+    """Rate-limit, inspect, redact PII, proxy, and audit ``/v1/chat/completions``."""
+    gateway_start = time.perf_counter()
     request_id = request.headers.get("x-request-id") or f"gw-{uuid.uuid4().hex[:12]}"
     raw_body = await request.body()
 
@@ -211,6 +234,73 @@ async def chat_completions_proxy(request: Request) -> Response:
             request_id=request_id,
         )
 
+    client_id = extract_client_id(
+        authorization=request.headers.get("authorization"),
+        x_api_key=request.headers.get("x-api-key"),
+        x_forwarded_for=request.headers.get("x-forwarded-for"),
+        client_host=request.client.host if request.client else None,
+    )
+    model_name = str(payload.get("model", ""))
+    is_stream = bool(payload.get("stream", False))
+    input_chars = calculate_payload_input_chars(payload)
+    est_tokens = estimate_tokens(input_chars)
+
+    audit_db: AuditDatabase | None = getattr(request.app.state, "audit_db", None)
+    rate_limiter: RateLimiter | None = getattr(request.app.state, "rate_limiter", None)
+
+    # Phase 5: Per-API-Key QPM & max input length guard (HTTP 429)
+    rate_limit_headers: dict[str, str] = {}
+    if rate_limiter is not None:
+        rl_result: RateLimitResult = rate_limiter.check(client_id, input_chars)
+        rate_limit_headers = rate_limiter.build_headers(rl_result)
+        if not rl_result.allowed:
+            overhead_ms = (time.perf_counter() - gateway_start) * 1000.0
+            logger.warning(
+                "Rate-limited request %s (client=%s, rule=%s): %s",
+                request_id,
+                client_id,
+                rl_result.rule_id,
+                rl_result.reason,
+            )
+            _schedule_audit(
+                background_tasks,
+                audit_db,
+                AuditRecord(
+                    timestamp=datetime.now(UTC),
+                    request_id=request_id,
+                    client_id=client_id,
+                    model=model_name,
+                    action="rate_limited",
+                    blocked=True,
+                    matched_rule_ids=[rl_result.rule_id] if rl_result.rule_id else [],
+                    risk_level="medium",
+                    detect_stage="rate_limit",
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    is_stream=is_stream,
+                    gateway_overhead_ms=overhead_ms,
+                    estimated_tokens=est_tokens,
+                    reason=rl_result.reason,
+                ),
+            )
+            return _openai_error(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                message=rl_result.reason,
+                error_type="rate_limit_error",
+                code=rl_result.code or "rate_limit_exceeded",
+                request_id=request_id,
+                details={
+                    "rule_id": rl_result.rule_id,
+                    "limit": rl_result.limit,
+                    "retry_after_seconds": rl_result.retry_after_seconds,
+                },
+                extra_headers={
+                    "X-Gateway-Action": "rate_limited",
+                    "X-Gateway-Rules": rl_result.rule_id,
+                    **rate_limit_headers,
+                },
+                background=background_tasks,
+            )
+
     # Phase 3: Three-stage prompt injection detection before forwarding upstream
     detector: PromptInjectionDetector | None = getattr(request.app.state, "detector", None)
     detection: DetectionResult | None = None
@@ -219,6 +309,7 @@ async def chat_completions_proxy(request: Request) -> Response:
         request.state.detection_result = detection
 
         if detection.blocked:
+            overhead_ms = (time.perf_counter() - gateway_start) * 1000.0
             logger.warning(
                 "Blocked request %s: rules=%s risk=%s stage=%s latency_ms=%.3f",
                 request_id,
@@ -226,6 +317,26 @@ async def chat_completions_proxy(request: Request) -> Response:
                 detection.risk_level,
                 detection.stage,
                 detection.latency_ms,
+            )
+            _schedule_audit(
+                background_tasks,
+                audit_db,
+                AuditRecord(
+                    timestamp=datetime.now(UTC),
+                    request_id=request_id,
+                    client_id=client_id,
+                    model=model_name,
+                    action="block",
+                    blocked=True,
+                    matched_rule_ids=list(detection.matched_rule_ids),
+                    risk_level=detection.risk_level,
+                    detect_stage=detection.stage,
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    is_stream=is_stream,
+                    gateway_overhead_ms=overhead_ms,
+                    estimated_tokens=est_tokens,
+                    reason=detection.reason,
+                ),
             )
             details: dict[str, Any] = {
                 "rule_ids": detection.matched_rule_ids,
@@ -245,7 +356,8 @@ async def chat_completions_proxy(request: Request) -> Response:
                 code="prompt_injection_blocked",
                 request_id=request_id,
                 details=details,
-                extra_headers=_detection_headers(detection),
+                extra_headers={**_detection_headers(detection), **rate_limit_headers},
+                background=background_tasks,
             )
 
         if detection.action == "log":
@@ -272,10 +384,11 @@ async def chat_completions_proxy(request: Request) -> Response:
                 input_pii.matched_rule_ids,
             )
 
+    pre_forward_overhead_ms = (time.perf_counter() - gateway_start) * 1000.0
+
     cfg: GatewaySettings = request.app.state.settings
     client: httpx.AsyncClient = request.app.state.http_client
 
-    is_stream = bool(forward_payload.get("stream", False))
     upstream_url = _build_upstream_url(cfg.upstream_base_url, "/chat/completions")
     upstream_headers = _build_upstream_headers(
         request,
@@ -283,7 +396,7 @@ async def chat_completions_proxy(request: Request) -> Response:
         is_stream=is_stream,
         request_id=request_id,
     )
-    security_headers = _detection_headers(detection)
+    security_headers = {**_detection_headers(detection), **rate_limit_headers}
 
     if is_stream:
         return await _forward_streaming(
@@ -294,6 +407,14 @@ async def chat_completions_proxy(request: Request) -> Response:
             request_id=request_id,
             security_headers={**security_headers, **_pii_headers(input_pii)},
             pii_masker=pii_masker,
+            background_tasks=background_tasks,
+            audit_db=audit_db,
+            client_id=client_id,
+            model_name=model_name,
+            detection=detection,
+            input_pii=input_pii,
+            pre_forward_overhead_ms=pre_forward_overhead_ms,
+            estimated_tokens=est_tokens,
         )
 
     return await _forward_non_streaming(
@@ -306,6 +427,64 @@ async def chat_completions_proxy(request: Request) -> Response:
         pii_masker=pii_masker,
         input_pii=input_pii,
         request=request,
+        background_tasks=background_tasks,
+        audit_db=audit_db,
+        client_id=client_id,
+        model_name=model_name,
+        detection=detection,
+        pre_forward_overhead_ms=pre_forward_overhead_ms,
+        estimated_tokens=est_tokens,
+    )
+
+
+def _compose_allowed_audit_record(
+    *,
+    request_id: str,
+    client_id: str,
+    model_name: str,
+    detection: DetectionResult | None,
+    input_pii: PIIMaskResult | None,
+    output_redacted: int,
+    output_pii_rules: list[str],
+    status_code: int,
+    is_stream: bool,
+    overhead_ms: float,
+    estimated_tokens: int,
+) -> AuditRecord:
+    input_redacted = input_pii.redacted_count if input_pii is not None else 0
+    matched_rules: list[str] = []
+    if detection is not None:
+        matched_rules.extend(detection.matched_rule_ids)
+    if input_pii is not None:
+        matched_rules.extend(input_pii.matched_rule_ids)
+    matched_rules.extend(output_pii_rules)
+    matched_rules = list(dict.fromkeys(matched_rules))
+
+    action = detection.action if detection is not None else "allow"
+    if action == "allow" and (input_redacted > 0 or output_redacted > 0):
+        action = "mask"
+
+    risk_level = detection.risk_level if detection is not None else "none"
+    if risk_level == "none" and (input_redacted > 0 or output_redacted > 0):
+        risk_level = "high"
+
+    return AuditRecord(
+        timestamp=datetime.now(UTC),
+        request_id=request_id,
+        client_id=client_id,
+        model=model_name,
+        action=action,
+        blocked=False,
+        matched_rule_ids=matched_rules,
+        risk_level=risk_level,
+        detect_stage=detection.stage if detection is not None else "none",
+        status_code=status_code,
+        is_stream=is_stream,
+        pii_input_redacted=input_redacted,
+        pii_output_redacted=output_redacted,
+        gateway_overhead_ms=overhead_ms,
+        estimated_tokens=estimated_tokens,
+        reason=detection.reason if detection is not None else "",
     )
 
 
@@ -320,6 +499,13 @@ async def _forward_non_streaming(
     pii_masker: StreamingPIIMasker | None,
     input_pii: PIIMaskResult | None,
     request: Request,
+    background_tasks: BackgroundTasks,
+    audit_db: AuditDatabase | None,
+    client_id: str,
+    model_name: str,
+    detection: DetectionResult | None,
+    pre_forward_overhead_ms: float,
+    estimated_tokens: int,
 ) -> Response:
     try:
         upstream_resp = await client.post(
@@ -328,6 +514,23 @@ async def _forward_non_streaming(
             headers=headers,
         )
     except httpx.TimeoutException:
+        _schedule_audit(
+            background_tasks,
+            audit_db,
+            _compose_allowed_audit_record(
+                request_id=request_id,
+                client_id=client_id,
+                model_name=model_name,
+                detection=detection,
+                input_pii=input_pii,
+                output_redacted=0,
+                output_pii_rules=[],
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                is_stream=False,
+                overhead_ms=pre_forward_overhead_ms,
+                estimated_tokens=estimated_tokens,
+            ),
+        )
         return _openai_error(
             status_code=status.HTTP_504_GATEWAY_TIMEOUT,
             message="Upstream LLM API timed out.",
@@ -335,8 +538,26 @@ async def _forward_non_streaming(
             code="gateway_timeout",
             request_id=request_id,
             extra_headers={**security_headers, **_pii_headers(input_pii)},
+            background=background_tasks,
         )
     except httpx.RequestError as exc:
+        _schedule_audit(
+            background_tasks,
+            audit_db,
+            _compose_allowed_audit_record(
+                request_id=request_id,
+                client_id=client_id,
+                model_name=model_name,
+                detection=detection,
+                input_pii=input_pii,
+                output_redacted=0,
+                output_pii_rules=[],
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                is_stream=False,
+                overhead_ms=pre_forward_overhead_ms,
+                estimated_tokens=estimated_tokens,
+            ),
+        )
         return _openai_error(
             status_code=status.HTTP_502_BAD_GATEWAY,
             message=f"Failed to reach upstream LLM API: {exc.__class__.__name__}.",
@@ -344,11 +565,13 @@ async def _forward_non_streaming(
             code="bad_gateway",
             request_id=request_id,
             extra_headers={**security_headers, **_pii_headers(input_pii)},
+            background=background_tasks,
         )
 
     media_type = upstream_resp.headers.get("content-type", "application/json")
     content_bytes = upstream_resp.content
     output_pii: PIIMaskResult | None = None
+    egress_start = time.perf_counter()
 
     # Phase 4 (Egress - Non-Streaming): Regex + optional Presidio NER redaction
     if pii_masker is not None and 200 <= upstream_resp.status_code < 300:
@@ -373,6 +596,27 @@ async def _forward_non_streaming(
                     output_pii.matched_rule_ids,
                 )
 
+    egress_overhead_ms = (time.perf_counter() - egress_start) * 1000.0
+    total_overhead_ms = pre_forward_overhead_ms + egress_overhead_ms
+
+    _schedule_audit(
+        background_tasks,
+        audit_db,
+        _compose_allowed_audit_record(
+            request_id=request_id,
+            client_id=client_id,
+            model_name=model_name,
+            detection=detection,
+            input_pii=input_pii,
+            output_redacted=output_pii.redacted_count if output_pii is not None else 0,
+            output_pii_rules=output_pii.matched_rule_ids if output_pii is not None else [],
+            status_code=upstream_resp.status_code,
+            is_stream=False,
+            overhead_ms=total_overhead_ms,
+            estimated_tokens=estimated_tokens,
+        ),
+    )
+
     response_headers = {
         "X-Request-ID": request_id,
         "X-Gateway-Mode": "non-stream",
@@ -384,6 +628,7 @@ async def _forward_non_streaming(
         status_code=upstream_resp.status_code,
         media_type=media_type,
         headers=response_headers,
+        background=background_tasks,
     )
 
 
@@ -396,6 +641,14 @@ async def _forward_streaming(
     request_id: str,
     security_headers: dict[str, str],
     pii_masker: StreamingPIIMasker | None,
+    background_tasks: BackgroundTasks,
+    audit_db: AuditDatabase | None,
+    client_id: str,
+    model_name: str,
+    detection: DetectionResult | None,
+    input_pii: PIIMaskResult | None,
+    pre_forward_overhead_ms: float,
+    estimated_tokens: int,
 ) -> Response:
     upstream_req = client.build_request(
         "POST",
@@ -406,6 +659,23 @@ async def _forward_streaming(
     try:
         upstream_resp = await client.send(upstream_req, stream=True)
     except httpx.TimeoutException:
+        _schedule_audit(
+            background_tasks,
+            audit_db,
+            _compose_allowed_audit_record(
+                request_id=request_id,
+                client_id=client_id,
+                model_name=model_name,
+                detection=detection,
+                input_pii=input_pii,
+                output_redacted=0,
+                output_pii_rules=[],
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                is_stream=True,
+                overhead_ms=pre_forward_overhead_ms,
+                estimated_tokens=estimated_tokens,
+            ),
+        )
         return _openai_error(
             status_code=status.HTTP_504_GATEWAY_TIMEOUT,
             message="Upstream LLM API timed out while establishing stream.",
@@ -413,8 +683,26 @@ async def _forward_streaming(
             code="gateway_timeout",
             request_id=request_id,
             extra_headers=security_headers,
+            background=background_tasks,
         )
     except httpx.RequestError as exc:
+        _schedule_audit(
+            background_tasks,
+            audit_db,
+            _compose_allowed_audit_record(
+                request_id=request_id,
+                client_id=client_id,
+                model_name=model_name,
+                detection=detection,
+                input_pii=input_pii,
+                output_redacted=0,
+                output_pii_rules=[],
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                is_stream=True,
+                overhead_ms=pre_forward_overhead_ms,
+                estimated_tokens=estimated_tokens,
+            ),
+        )
         return _openai_error(
             status_code=status.HTTP_502_BAD_GATEWAY,
             message=f"Failed to connect to upstream LLM API: {exc.__class__.__name__}.",
@@ -422,6 +710,7 @@ async def _forward_streaming(
             code="bad_gateway",
             request_id=request_id,
             extra_headers=security_headers,
+            background=background_tasks,
         )
 
     if upstream_resp.status_code >= 400:
@@ -430,6 +719,23 @@ async def _forward_streaming(
         finally:
             await upstream_resp.aclose()
 
+        _schedule_audit(
+            background_tasks,
+            audit_db,
+            _compose_allowed_audit_record(
+                request_id=request_id,
+                client_id=client_id,
+                model_name=model_name,
+                detection=detection,
+                input_pii=input_pii,
+                output_redacted=0,
+                output_pii_rules=[],
+                status_code=upstream_resp.status_code,
+                is_stream=True,
+                overhead_ms=pre_forward_overhead_ms,
+                estimated_tokens=estimated_tokens,
+            ),
+        )
         media_type = upstream_resp.headers.get("content-type", "application/json")
         return Response(
             content=error_body,
@@ -440,10 +746,33 @@ async def _forward_streaming(
                 "X-Gateway-Mode": "stream-error",
                 **security_headers,
             },
+            background=background_tasks,
         )
 
+    sse_session = pii_masker.create_sse_session() if pii_masker is not None else None
+
+    if audit_db is not None:
+
+        async def _persist_stream_audit() -> None:
+            record = _compose_allowed_audit_record(
+                request_id=request_id,
+                client_id=client_id,
+                model_name=model_name,
+                detection=detection,
+                input_pii=input_pii,
+                output_redacted=sse_session.total_redacted if sse_session is not None else 0,
+                output_pii_rules=sse_session.matched_rule_ids if sse_session is not None else [],
+                status_code=upstream_resp.status_code,
+                is_stream=True,
+                overhead_ms=pre_forward_overhead_ms,
+                estimated_tokens=estimated_tokens,
+            )
+            await audit_db.safe_write_record(record)
+
+        background_tasks.add_task(_persist_stream_audit)
+
     return StreamingResponse(
-        _sse_line_stream(upstream_resp, pii_masker=pii_masker, request_id=request_id),
+        _sse_line_stream(upstream_resp, sse_session=sse_session, request_id=request_id),
         status_code=upstream_resp.status_code,
         media_type="text/event-stream",
         headers={
@@ -454,4 +783,5 @@ async def _forward_streaming(
             "X-Gateway-Mode": "stream",
             **security_headers,
         },
+        background=background_tasks,
     )
