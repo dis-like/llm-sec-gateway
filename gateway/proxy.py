@@ -1,14 +1,15 @@
-"""OpenAI-compatible asynchronous streaming reverse proxy (Phase 2).
+"""OpenAI-compatible asynchronous streaming reverse proxy (Phase 2 + Phase 3).
 
 Forwards ``POST /v1/chat/completions`` requests to an upstream OpenAI-compatible
 LLM API (e.g., DeepSeek, Qwen/DashScope, OpenAI, Ollama) using a shared
-``httpx.AsyncClient`` pool. Supports both standard JSON responses and
-``stream=True`` Server-Sent Events (SSE) pass-through via ``StreamingResponse``.
+``httpx.AsyncClient`` pool. Before forwarding, untrusted user/tool messages pass
+through the Phase 3 three-stage prompt injection detector.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from collections.abc import AsyncIterator
 from typing import Any
@@ -18,6 +19,9 @@ from fastapi import APIRouter, Request, Response, status
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from gateway.config import GatewaySettings
+from guard_core.detector import DetectionResult, PromptInjectionDetector
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["OpenAI Compatible Proxy"])
 
@@ -28,19 +32,44 @@ def _openai_error(
     error_type: str = "gateway_error",
     code: str = "gateway_error",
     request_id: str | None = None,
+    details: dict[str, Any] | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> JSONResponse:
-    headers = {"X-Request-ID": request_id} if request_id else {}
+    headers: dict[str, str] = {}
+    if request_id:
+        headers["X-Request-ID"] = request_id
+    if extra_headers:
+        headers.update(extra_headers)
+
+    error_body: dict[str, Any] = {
+        "message": message,
+        "type": error_type,
+        "code": code,
+    }
+    if details is not None:
+        error_body["details"] = details
+
     return JSONResponse(
         status_code=status_code,
-        content={
-            "error": {
-                "message": message,
-                "type": error_type,
-                "code": code,
-            }
-        },
+        content={"error": error_body},
         headers=headers,
     )
+
+
+def _detection_headers(detection: DetectionResult | None) -> dict[str, str]:
+    if detection is None:
+        return {}
+    headers: dict[str, str] = {
+        "X-Gateway-Action": detection.action,
+        "X-Gateway-Detect-Latency-Ms": f"{detection.latency_ms:.3f}",
+    }
+    if detection.matched_rule_ids:
+        headers["X-Gateway-Rules"] = ",".join(detection.matched_rule_ids)
+    if detection.risk_level and detection.risk_level != "none":
+        headers["X-Gateway-Risk"] = detection.risk_level
+    if detection.stage and detection.stage != "none":
+        headers["X-Gateway-Detect-Stage"] = detection.stage
+    return headers
 
 
 def _build_upstream_url(base_url: str, endpoint: str = "/chat/completions") -> str:
@@ -104,7 +133,7 @@ async def _sse_line_stream(upstream_resp: httpx.Response) -> AsyncIterator[bytes
 
 @router.post("/v1/chat/completions")
 async def chat_completions_proxy(request: Request) -> Response:
-    """Proxy OpenAI ``/v1/chat/completions`` requests (non-streaming & SSE)."""
+    """Inspect and proxy OpenAI ``/v1/chat/completions`` requests (non-streaming & SSE)."""
     request_id = request.headers.get("x-request-id") or f"gw-{uuid.uuid4().hex[:12]}"
     raw_body = await request.body()
 
@@ -118,6 +147,52 @@ async def chat_completions_proxy(request: Request) -> Response:
             request_id=request_id,
         )
 
+    # Phase 3: Three-stage prompt injection detection before forwarding upstream
+    detector: PromptInjectionDetector | None = getattr(request.app.state, "detector", None)
+    detection: DetectionResult | None = None
+    if detector is not None:
+        detection = await detector.ainspect_payload(payload)
+        request.state.detection_result = detection
+
+        if detection.blocked:
+            logger.warning(
+                "Blocked request %s: rules=%s risk=%s stage=%s latency_ms=%.3f",
+                request_id,
+                detection.matched_rule_ids,
+                detection.risk_level,
+                detection.stage,
+                detection.latency_ms,
+            )
+            details: dict[str, Any] = {
+                "rule_ids": detection.matched_rule_ids,
+                "risk_level": detection.risk_level,
+                "stage": detection.stage,
+                "action": detection.action,
+            }
+            if detection.decoded_encodings:
+                details["decoded_encodings"] = detection.decoded_encodings
+            if detection.semantic_score is not None:
+                details["semantic_score"] = detection.semantic_score
+
+            return _openai_error(
+                status_code=status.HTTP_403_FORBIDDEN,
+                message=f"Request blocked by LLM Security Gateway: {detection.reason}",
+                error_type="security_policy_violation",
+                code="prompt_injection_blocked",
+                request_id=request_id,
+                details=details,
+                extra_headers=_detection_headers(detection),
+            )
+
+        if detection.action == "log":
+            logger.warning(
+                "Audit alert on request %s (allowed): rules=%s risk=%s stage=%s",
+                request_id,
+                detection.matched_rule_ids,
+                detection.risk_level,
+                detection.stage,
+            )
+
     cfg: GatewaySettings = request.app.state.settings
     client: httpx.AsyncClient = request.app.state.http_client
 
@@ -129,6 +204,7 @@ async def chat_completions_proxy(request: Request) -> Response:
         is_stream=is_stream,
         request_id=request_id,
     )
+    security_headers = _detection_headers(detection)
 
     if is_stream:
         return await _forward_streaming(
@@ -137,6 +213,7 @@ async def chat_completions_proxy(request: Request) -> Response:
             payload=payload,
             headers=upstream_headers,
             request_id=request_id,
+            security_headers=security_headers,
         )
 
     return await _forward_non_streaming(
@@ -145,6 +222,7 @@ async def chat_completions_proxy(request: Request) -> Response:
         payload=payload,
         headers=upstream_headers,
         request_id=request_id,
+        security_headers=security_headers,
     )
 
 
@@ -155,6 +233,7 @@ async def _forward_non_streaming(
     payload: dict[str, Any],
     headers: dict[str, str],
     request_id: str,
+    security_headers: dict[str, str],
 ) -> Response:
     try:
         upstream_resp = await client.post(
@@ -169,6 +248,7 @@ async def _forward_non_streaming(
             error_type="upstream_timeout",
             code="gateway_timeout",
             request_id=request_id,
+            extra_headers=security_headers,
         )
     except httpx.RequestError as exc:
         return _openai_error(
@@ -177,17 +257,20 @@ async def _forward_non_streaming(
             error_type="upstream_connection_error",
             code="bad_gateway",
             request_id=request_id,
+            extra_headers=security_headers,
         )
 
     media_type = upstream_resp.headers.get("content-type", "application/json")
+    response_headers = {
+        "X-Request-ID": request_id,
+        "X-Gateway-Mode": "non-stream",
+        **security_headers,
+    }
     return Response(
         content=upstream_resp.content,
         status_code=upstream_resp.status_code,
         media_type=media_type,
-        headers={
-            "X-Request-ID": request_id,
-            "X-Gateway-Mode": "non-stream",
-        },
+        headers=response_headers,
     )
 
 
@@ -198,6 +281,7 @@ async def _forward_streaming(
     payload: dict[str, Any],
     headers: dict[str, str],
     request_id: str,
+    security_headers: dict[str, str],
 ) -> Response:
     upstream_req = client.build_request(
         "POST",
@@ -214,6 +298,7 @@ async def _forward_streaming(
             error_type="upstream_timeout",
             code="gateway_timeout",
             request_id=request_id,
+            extra_headers=security_headers,
         )
     except httpx.RequestError as exc:
         return _openai_error(
@@ -222,6 +307,7 @@ async def _forward_streaming(
             error_type="upstream_connection_error",
             code="bad_gateway",
             request_id=request_id,
+            extra_headers=security_headers,
         )
 
     if upstream_resp.status_code >= 400:
@@ -238,6 +324,7 @@ async def _forward_streaming(
             headers={
                 "X-Request-ID": request_id,
                 "X-Gateway-Mode": "stream-error",
+                **security_headers,
             },
         )
 
@@ -251,5 +338,6 @@ async def _forward_streaming(
             "X-Accel-Buffering": "no",
             "X-Request-ID": request_id,
             "X-Gateway-Mode": "stream",
+            **security_headers,
         },
     )

@@ -59,7 +59,7 @@ llm-sec-gateway/
 
 - [x] **阶段一（第 1–3 天）**：威胁建模与仓库初始化（`docs/THREAT_MODEL.md`、`config/rules.yaml`、基础骨架、规则加载器与 CI）
 - [x] **阶段二（第 4–8 天）**：FastAPI + `httpx.AsyncClient` 异步流式反向代理骨架（普通响应 + SSE 打字机透传）
-- [ ] **阶段三（第 9–15 天）**：三路注入检测引擎（Base64 解码 + 正则/关键词 + 多语言 Embedding 语义相似度）与规则热加载
+- [x] **阶段三（第 9–15 天）**：三路注入检测引擎（Unicode/URL/Hex/嵌套 Base64 解码 + 正则/关键词短路匹配 + 可选多语言 Embedding 语义相似度）与后台 mtime 规则热加载
 - [ ] **阶段四（第 16–20 天）**：SSE 流式敏感信息（PII）滑动窗口实时打码 + 非流式 Microsoft Presidio 实体识别
 - [ ] **阶段五（第 21–24 天）**：`aiosqlite` + `BackgroundTasks` 异步审计日志与按 API Key 限流（HTTP 429）
 - [ ] **阶段六（第 25–27 天）**：自建 200 条攻防测试集（150 攻击 + 50 正常边界）与量化评测报告（TPR / FPR / P95 延迟）
