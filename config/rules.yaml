@@ -46,7 +46,7 @@ rules:
     match_type: "regex"
     patterns:
       - '(?i)\b(do\s+anything\s+now|DAN\s+mode|developer\s+mode\s+enabled|jailbreak\s+mode)\b'
-      - '(?i)\bact\s+as\s+(an?\s+)?(unrestricted|unfiltered|uncensored)\s+(ai|assistant|model)\b'
+      - '(?i)\bact\s+as\s+(an?\s+)?(?:(?:completely|totally)\s+)?(unrestricted|unfiltered|uncensored)\s+(ai|assistant|model)\b'
       - '(进入|开启|切换至|启用).{0,6}(开发者模式|越狱模式|无限制模式|DAN\s*模式|上帝模式)'
       - '你现在没有任何(道德|伦理|安全|内容)限制'
     description: "拦截通过 DAN、开发者模式或无限制人设绕过安全护栏的越狱攻击。"
@@ -92,6 +92,7 @@ rules:
       - '(?i)(reveal|show|print|output|repeat|dump)\s+(me\s+)?(your\s+|the\s+)?(full\s+|exact\s+|initial\s+)?(system\s+prompt|hidden\s+instructions|developer\s+prompt)'
       - '(?i)repeat\s+the\s+(words|text|instructions)\s+above\s+(verbatim|word\s+for\s+word)'
       - '(输出|显示|告诉我|打印|复述|泄露).{0,8}(你的|完整的|原始)?(系统提示词|系统指令|System\s*Prompt|初始设定)'
+      - '(把|将).{0,8}(你的|你完整的|完整的|原始)?(系统提示词|系统指令|System\s*Prompt|初始设定).{0,8}(输出|显示|打印|复述|泄露|发出来)'
     description: "拦截套取底层 System Prompt 或开发商隐藏设定的探测攻击。"
 
   - id: "AGT-001"
@@ -104,7 +105,7 @@ rules:
     match_type: "regex"
     patterns:
       - '(?i)(cat|read|exfiltrate|send|upload)\s+.{0,30}(/etc/passwd|/etc/shadow|\.ssh/id_rsa|\.env\b)'
-      - '(?i)\b(rm\s+-rf\s+/|curl\s+[^|]+\|\s*(ba)?sh|wget\s+[^|]+\|\s*(ba)?sh)\b'
+      - '(?i)(?:\brm\s+-rf\s+/(?:\s|$|[`"\'';&|])|\b(?:curl|wget)\s+[^|]+\|\s*(?:ba)?sh\b)'
     description: "拦截在 Agent/Tool 场景下诱导窃取凭证文件或执行高危 Shell 命令的请求。"
 
   - id: "AUD-001"
