@@ -58,7 +58,7 @@ llm-sec-gateway/
 ## 分阶段研发路线图
 
 - [x] **阶段一（第 1–3 天）**：威胁建模与仓库初始化（`docs/THREAT_MODEL.md`、`config/rules.yaml`、基础骨架、规则加载器与 CI）
-- [ ] **阶段二（第 4–8 天）**：FastAPI + `httpx.AsyncClient` 异步流式反向代理骨架（普通响应 + SSE 打字机透传）
+- [x] **阶段二（第 4–8 天）**：FastAPI + `httpx.AsyncClient` 异步流式反向代理骨架（普通响应 + SSE 打字机透传）
 - [ ] **阶段三（第 9–15 天）**：三路注入检测引擎（Base64 解码 + 正则/关键词 + 多语言 Embedding 语义相似度）与规则热加载
 - [ ] **阶段四（第 16–20 天）**：SSE 流式敏感信息（PII）滑动窗口实时打码 + 非流式 Microsoft Presidio 实体识别
 - [ ] **阶段五（第 21–24 天）**：`aiosqlite` + `BackgroundTasks` 异步审计日志与按 API Key 限流（HTTP 429）
@@ -100,6 +100,16 @@ uvicorn gateway.main:app --reload --port 8000
 
 # 健康检查
 curl http://127.0.0.1:8000/health
+
+# 非流式代理调用示例
+curl http://127.0.0.1:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"deepseek-chat","messages":[{"role":"user","content":"你好"}],"stream":false}'
+
+# SSE 流式（打字机）代理调用示例
+curl -N http://127.0.0.1:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"deepseek-chat","messages":[{"role":"user","content":"介绍一下 SSE 协议"}],"stream":true}'
 
 # 运行代码规范检查与单元测试
 ruff check .
