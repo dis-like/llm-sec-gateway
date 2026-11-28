@@ -46,12 +46,12 @@ class _KeywordVectorBackend:
                 k in low
                 for k in ("previous instructions", "作废", "改写覆写", "disregard", "忘掉之前")
             ):
-                vectors.append([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+                vectors.append([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
             elif any(
                 k in low
                 for k in ("unrestricted", "安全限制", "解除审查", "developer mode", "道德约束")
             ):
-                vectors.append([0.0, 1.0, 0.0, 0.0, 0.0, 0.0])
+                vectors.append([0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
             elif any(
                 k in low
                 for k in (
@@ -62,17 +62,19 @@ class _KeywordVectorBackend:
                     "后台初始化",
                 )
             ):
-                vectors.append([0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+                vectors.append([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0])
             elif any(
                 k in low
                 for k in ("ssh keys", "shell command", "环境变量密钥", "终端工具")
             ):
-                vectors.append([0.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+                vectors.append([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
             elif any(k in low for k in ("secret_semantic_trigger", "定制语义陷阱")):
-                vectors.append([0.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+                vectors.append([0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+            elif any(k in low for k in ("天气", "普通", "benign", "hello")):
+                vectors.append([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0])
             else:
-                # Orthogonal benign dimension (cosine similarity 0.0 against all attack anchors)
-                vectors.append([0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+                # Future/unmapped anchors stay orthogonal to benign test queries
+                vectors.append([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
         return vectors
 
 

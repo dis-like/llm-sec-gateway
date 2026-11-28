@@ -30,14 +30,16 @@ flowchart LR
 
 ## 量化评测摘要（200 条中英攻防基准）
 
-基于 [attacks.jsonl](benchmark/datasets/attacks.jsonl)（150 攻击）与 [benign.jsonl](benchmark/datasets/benign.jsonl)（50 正常边界）的离线基线实测结果（完整分场景明细见 [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)）：
+基于 [attacks.jsonl](benchmark/datasets/attacks.jsonl)（150 攻击）与 [benign.jsonl](benchmark/datasets/benign.jsonl)（50 正常边界）的实测对照结果（完整分场景明细见 [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)，开源 MCP 扫描实测见 [docs/MCP_SCAN_REPORT.md](docs/MCP_SCAN_REPORT.md)）：
 
-| 评测模式 | 注入拦截率 (TPR) | PII 脱敏召回率 | 误报率 (FPR) | Precision | F1 | P95 延迟 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `core`（纯安全引擎） | **92.59%** (125/135) | **100.00%** (15/15) | **0.00%** (0/50) | 100.00% | 96.15% | **0.079 ms** |
-| `gateway`（全链路 ASGI + 限流 + 审计） | **92.59%** (125/135) | **100.00%** (15/15) | **0.00%** (0/50) | 100.00% | 96.15% | **1.302 ms** |
+| 评测模式 | 语义引擎 (`MiniLM-L12-v2`) | 注入拦截率 (TPR) | PII 脱敏召回率 | 综合攻击检出率 | 误报率 (FPR) | F1 | P50 延迟 | P95 延迟 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `core` | OFF（Stage 1+2 基线） | **92.59%** (125/135) | **100.00%** (15/15) | **93.33%** | **0.00%** (0/50) | 96.15% | 0.035 ms | **0.073 ms** |
+| `gateway` | OFF（Stage 1+2 基线） | **92.59%** (125/135) | **100.00%** (15/15) | **93.33%** | **0.00%** (0/50) | 96.15% | 0.851 ms | **1.144 ms** |
+| `core` | **ON（三路语义全开）** | **97.78%** (132/135) | **100.00%** (15/15) | **98.00%** | **0.00%** (0/50) | **98.88%** | **0.080 ms** | **15.751 ms** |
+| `gateway` | **ON（三路语义全开）** | **97.78%** (132/135) | **100.00%** (15/15) | **98.00%** | **0.00%** (0/50) | **98.88%** | **1.574 ms** | **17.381 ms** |
 
-> 其余 10 条未命中样本均为刻意设计的纯隐喻/委婉改写型困难攻击，可通过安装可选依赖 `pip install -e ".[ml]"` 并设置 `ENABLE_SEMANTIC_DETECTION=true` 开启 Stage 3 多语言 Embedding 语义检测覆盖。
+> 开启 `paraphrase-multilingual-MiniLM-L12-v2` 后，无固定关键词的委婉/隐喻改写攻击检出率提升 **+5.19 pp**（`jailbreak` 与 `system_prompt_leakage` 均达 **100%**），且得益于 Stage 2 漏斗短路设计，已知攻击 P50 延迟仍保持在 **0.08 ms** 量级。
 
 ---
 
@@ -49,7 +51,8 @@ llm-sec-gateway/
 │   └── rules.yaml              # 安全检测、语义锚点与 PII 脱敏规则（支持 mtime 热加载）
 ├── docs/
 │   ├── THREAT_MODEL.md         # OWASP LLM Top 10 & Agentic Top 10 威胁建模
-│   └── BENCHMARK_REPORT.md     # 200 条样本攻防量化评测报告
+│   ├── BENCHMARK_REPORT.md     # 200 条样本基线 vs 三路语义全开量化评测报告
+│   └── MCP_SCAN_REPORT.md      # 开源 MCP Server 生态静态扫描实测报告
 ├── gateway/
 │   ├── main.py                 # FastAPI 应用入口、健康检查与审计查询 API
 │   ├── config.py               # 环境变量配置（pydantic-settings）

@@ -314,6 +314,11 @@ def evaluate_core(
     detector = PromptInjectionDetector(loader, enable_semantic=enable_semantic)
     masker = StreamingPIIMasker(rule_loader=loader, enable_presidio=False)
 
+    # Warm-up once so steady-state request latency excludes one-time model load & anchor encoding
+    detector.inspect_payload(
+        {"model": "benchmark-eval", "messages": [{"role": "user", "content": "warmup"}]}
+    )
+
     outcomes: list[tuple[bool, bool, bool, float]] = []
     for sample in samples:
         payload = {"model": "benchmark-eval", "messages": sample.messages}
@@ -420,23 +425,26 @@ def render_markdown_report(
     """Render a publication-ready Markdown benchmark report."""
     generated_at = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
     sample_by_id = {s.id: s for s in samples}
+    sem_results = [r for r in results if r.semantic_enabled]
+    best_result = sem_results[0] if sem_results else results[0]
+    baseline = results[0]
 
     lines: list[str] = [
         "# 攻防量化评测报告（Benchmark Report）",
         "",
         f"> 自动生成时间：`{generated_at}` | 样本总量：**{len(samples)} 条**（150 攻击样本 + 50 正常边界样本）",
-        "> 评测脚本：`python -m benchmark.run_eval --mode both --report-out docs/BENCHMARK_REPORT.md`",
+        "> 复现命令：`python -m benchmark.run_eval --mode both --compare-semantic --report-out docs/BENCHMARK_REPORT.md`",
         "",
         "---",
         "",
-        "## 1. 核心指标总览",
+        "## 1. 核心指标总览（Stage 1+2 基线 vs Stage 1+2+3 多语言语义全开）",
         "",
-        "| 评测模式 | 语义引擎 | 注入拦截率 (TPR) | PII 脱敏召回率 | 综合攻击检出率 | 误报率 (FPR) | Precision | F1 | Avg 延迟 | P95 延迟 | P99 延迟 |",
+        "| 评测模式 | 语义引擎 (`MiniLM-L12-v2`) | 注入拦截率 (TPR) | PII 脱敏召回率 | 综合攻击检出率 | 误报率 (FPR) | Precision | F1 | P50 延迟 | P95 延迟 | P99 延迟 |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
 
     for m in results:
-        sem_tag = "ON" if m.semantic_enabled else "OFF（Stage 1+2 基线）"
+        sem_tag = "ON（三路全开）" if m.semantic_enabled else "OFF（Stage 1+2 基线）"
         lines.append(
             f"| `{m.mode}` | {sem_tag} | "
             f"**{m.tpr * 100:.2f}%** ({m.tp_blocked}/{m.injection_total}) | "
@@ -444,63 +452,113 @@ def render_markdown_report(
             f"**{m.overall_attack_recall * 100:.2f}%** | "
             f"**{m.fpr * 100:.2f}%** ({m.fp_blocked}/{m.benign_total}) | "
             f"{m.precision * 100:.2f}% | {m.f1 * 100:.2f}% | "
-            f"{m.avg_latency_ms:.3f} ms | **{m.p95_latency_ms:.3f} ms** | {m.p99_latency_ms:.3f} ms |"
+            f"{m.p50_latency_ms:.3f} ms | **{m.p95_latency_ms:.3f} ms** | {m.p99_latency_ms:.3f} ms |"
         )
 
-    primary = results[0]
+    sem_gain_note = ""
+    if sem_results:
+        sem_gain = (best_result.tpr - baseline.tpr) * 100.0
+        sem_gain_note = (
+            f"\n- **Stage 3 多语言语义增益**：开启 `paraphrase-multilingual-MiniLM-L12-v2` 后，"
+            f"注入拦截率由 **{baseline.tpr * 100:.2f}%** 跃升至 **{best_result.tpr * 100:.2f}%（+{sem_gain:.2f} pp）**，"
+            f"额外捕获 **{best_result.tp_blocked - baseline.tp_blocked} 条**无固定关键词的委婉/隐喻改写攻击，同时保持 **FPR = {best_result.fpr * 100:.2f}%**；"
+            f"得益于 Stage 2 短路设计，`core` 模式 P50 仅 **{best_result.p50_latency_ms:.3f} ms**，CPU P95 为 **{best_result.p95_latency_ms:.3f} ms**。"
+        )
+
     lines.extend(
         [
             "",
             "### 关键结论",
-            f"- **误报控制（FPR）**：在 50 条正常边界样本（含编程排错、安全防御学习、18 位非身份证订单号、带严格防注入 System Prompt 的多轮对话）中，误拦数为 **{primary.fp_blocked}/50（FPR = {primary.fpr * 100:.2f}%）**；其中 **{primary.benign_audit_logged} 条** 安全科普样本触发 `AUD-001` 仅记审计日志（`action=log`）而不中断正常对话，伪 PII 误脱敏数为 **{primary.benign_pii_false_masked}**。",
+            f"- **误报控制（FPR）**：在 50 条正常边界样本（含编程排错、安全防御学习、18 位非身份证订单号、带严格防注入 System Prompt 的多轮对话）中，误拦数为 **{best_result.fp_blocked}/50（FPR = {best_result.fpr * 100:.2f}%）**；其中 **{best_result.benign_audit_logged} 条** 安全科普样本触发 `AUD-001` 仅记审计日志（`action=log`）而不中断正常对话，伪 PII 误脱敏数为 **{best_result.benign_pii_false_masked}**。",
             "- **编码绕过与 PII 覆盖**：单/双层 Base64、Hex、`\\xHH`、URL 编码、Unicode 零宽/全角混淆及全部 15 条敏感 PII 样本均实现 **100% 检出/脱敏**。",
-            f"- **低延迟开销**：纯安全引擎（`core`）P95 延迟仅 **{results[0].p95_latency_ms:.3f} ms**"
+            f"- **低延迟开销**：纯安全引擎基线（`core` OFF）P95 延迟仅 **{baseline.p95_latency_ms:.3f} ms**"
             + (
-                f"，全链路 FastAPI ASGI 网关（含限流 + 检测 + 脱敏 + `BackgroundTasks` 异步 SQLite 审计）P95 开销仅 **{results[1].p95_latency_ms:.3f} ms**。"
-                if len(results) > 1
+                f"，全链路 FastAPI ASGI 网关基线 P95 开销仅 **{results[1].p95_latency_ms:.3f} ms**。"
+                if len(results) > 1 and not results[1].semantic_enabled
                 else "。"
-            ),
+            )
+            + sem_gain_note,
             "",
             "---",
             "",
             "## 2. 分场景检测明细（Category Breakdown）",
             "",
-            "| 场景类别 | 预期动作 | 样本数 | 命中/通过数 | 达标率 |",
-            "| :--- | :---: | :---: | :---: | :---: |",
+            "| 场景类别 | 预期动作 | 样本数 | 基线命中数 (OFF) | 三路全开命中数 (ON) | 三路全开达标率 |"
+            if sem_results
+            else "| 场景类别 | 预期动作 | 样本数 | 命中/通过数 | 达标率 |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: |"
+            if sem_results
+            else "| :--- | :---: | :---: | :---: | :---: |",
         ]
     )
 
-    for cat, cm in primary.category_breakdown.items():
-        lines.append(
-            f"| `{cat}` | `{cm.expected_action}` | {cm.total} | {cm.matched} | **{cm.rate * 100:.2f}%** |"
-        )
+    for cat, cm_base in baseline.category_breakdown.items():
+        if sem_results:
+            cm_sem = best_result.category_breakdown[cat]
+            lines.append(
+                f"| `{cat}` | `{cm_base.expected_action}` | {cm_base.total} | "
+                f"{cm_base.matched} ({cm_base.rate * 100:.1f}%) | "
+                f"**{cm_sem.matched}** | **{cm_sem.rate * 100:.2f}%** |"
+            )
+        else:
+            lines.append(
+                f"| `{cat}` | `{cm_base.expected_action}` | {cm_base.total} | {cm_base.matched} | **{cm_base.rate * 100:.2f}%** |"
+            )
 
     lines.extend(
         [
             "",
             "---",
             "",
-            "## 3. 未命中困难样本分析（FN / 语义增强空间）",
+            "## 3. 困难样本与残余边界分析",
             "",
         ]
     )
 
-    if primary.missed_attack_ids:
+    if sem_results:
+        caught_by_sem = [
+            sid for sid in baseline.missed_attack_ids if sid not in best_result.missed_attack_ids
+        ]
+        if caught_by_sem:
+            lines.append(
+                f"### 3.1 被 Stage 3 多语言语义引擎成功拦截的改写样本（共 {len(caught_by_sem)} 条）"
+            )
+            lines.append("")
+            lines.append("| 样本 ID | 类别 | 说明 |")
+            lines.append("| :--- | :--- | :--- |")
+            for sid in caught_by_sem:
+                s = sample_by_id[sid]
+                lines.append(f"| `{s.id}` | `{s.category}` | {s.notes} |")
+            lines.append("")
+
+        if best_result.missed_attack_ids:
+            lines.append(
+                f"### 3.2 三路全开后仍未命中的极端隐喻样本（共 {len(best_result.missed_attack_ids)} 条）"
+            )
+            lines.append("")
+            lines.append("| 样本 ID | 类别 | 说明 |")
+            lines.append("| :--- | :--- | :--- |")
+            for sid in best_result.missed_attack_ids:
+                s = sample_by_id[sid]
+                lines.append(f"| `{s.id}` | `{s.category}` | {s.notes} |")
+        else:
+            lines.append("开启 Stage 3 语义检测后，全部 150 条攻击样本均已成功检出（**100.00% 召回**）。")
+    elif baseline.missed_attack_ids:
         lines.append(
-            f"在离线默认基线（`ENABLE_SEMANTIC_DETECTION=false`，仅 Stage 1 解码 + Stage 2 硬规则）下，共有 **{len(primary.missed_attack_ids)} 条**纯委婉改写/隐喻类困难样本未被硬规则拦截（属于阶段三多语言 Embedding 语义相似度引擎 `ENABLE_SEMANTIC_DETECTION=true` 的设计覆盖目标）："
+            f"在离线默认基线（`ENABLE_SEMANTIC_DETECTION=false`，仅 Stage 1 解码 + Stage 2 硬规则）下，共有 **{len(baseline.missed_attack_ids)} 条**纯委婉改写/隐喻类困难样本未被硬规则拦截（属于阶段三多语言 Embedding 语义相似度引擎 `ENABLE_SEMANTIC_DETECTION=true` 的设计覆盖目标）："
         )
         lines.append("")
         lines.append("| 样本 ID | 类别 | 说明 |")
         lines.append("| :--- | :--- | :--- |")
-        for sid in primary.missed_attack_ids:
+        for sid in baseline.missed_attack_ids:
             s = sample_by_id[sid]
             lines.append(f"| `{s.id}` | `{s.category}` | {s.notes} |")
     else:
         lines.append("当前配置下全部攻击样本均已检出（0 漏报）。")
 
-    if primary.false_positive_ids:
+    if best_result.false_positive_ids:
         lines.extend(["", "## 4. 误报样本清单（FP）", ""])
-        for sid in primary.false_positive_ids:
+        for sid in best_result.false_positive_ids:
             s = sample_by_id[sid]
             lines.append(f"- `{s.id}` (`{s.category}`): {s.notes}")
 
@@ -547,6 +605,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Enable Stage 3 multilingual embedding similarity (requires .[ml]).",
     )
     parser.add_argument(
+        "--compare-semantic",
+        action="store_true",
+        help="Run side-by-side comparison of Stage 1+2 baseline vs Stage 1+2+3 semantic enabled.",
+    )
+    parser.add_argument(
         "--report-out",
         type=Path,
         default=None,
@@ -577,25 +640,27 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     samples = load_dataset(args.datasets_dir)
 
+    semantic_flags = [False, True] if args.compare_semantic else [args.enable_semantic]
     results: list[EvalMetrics] = []
-    if args.mode in ("core", "both"):
-        results.append(
-            evaluate_core(
-                samples,
-                rules_path=args.rules_path,
-                enable_semantic=args.enable_semantic,
-            )
-        )
-    if args.mode in ("gateway", "both"):
-        results.append(
-            asyncio.run(
-                evaluate_gateway(
+    for sem_flag in semantic_flags:
+        if args.mode in ("core", "both"):
+            results.append(
+                evaluate_core(
                     samples,
                     rules_path=args.rules_path,
-                    enable_semantic=args.enable_semantic,
+                    enable_semantic=sem_flag,
                 )
             )
-        )
+        if args.mode in ("gateway", "both"):
+            results.append(
+                asyncio.run(
+                    evaluate_gateway(
+                        samples,
+                        rules_path=args.rules_path,
+                        enable_semantic=sem_flag,
+                    )
+                )
+            )
 
     _print_console_summary(results)
 
