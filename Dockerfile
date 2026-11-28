@@ -24,7 +24,7 @@ COPY benchmark ./benchmark
 
 RUN pip install --upgrade pip \
     && if [ "$INSTALL_ML" = "true" ]; then \
-         pip install ".[ml]"; \
+         pip install ".[ml]" && python -m spacy download en_core_web_sm; \
        else \
          pip install .; \
        fi

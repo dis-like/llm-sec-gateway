@@ -26,6 +26,9 @@ services:
       ENABLE_PRESIDIO: "${ENABLE_PRESIDIO:-false}"
       ENABLE_RATE_LIMIT: "${ENABLE_RATE_LIMIT:-true}"
       ENABLE_AUDIT_LOG: "${ENABLE_AUDIT_LOG:-true}"
+      TRUST_PROXY_HEADERS: "${TRUST_PROXY_HEADERS:-false}"
+      MAX_REQUEST_BODY_BYTES: "${MAX_REQUEST_BODY_BYTES:-2097152}"
+      ADMIN_API_KEY: "${ADMIN_API_KEY:-}"
     volumes:
       # Mount config read-only so editing ./config/rules.yaml triggers live mtime hot-reload
       - ./config:/app/config:ro

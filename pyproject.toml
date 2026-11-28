@@ -43,7 +43,10 @@ llm-sec-mcp-scan = "mcp_scanner.scanner:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["gateway*", "guard_core*", "mcp_scanner*"]
+include = ["gateway*", "guard_core*", "mcp_scanner*", "benchmark*"]
+
+[tool.setuptools.package-data]
+benchmark = ["datasets/*.jsonl", "datasets/*.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

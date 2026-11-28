@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.metadata
+import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import httpx
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Query, Request, Response, status
+from fastapi.responses import JSONResponse
 
 from gateway.audit_db import AuditDatabase
 from gateway.config import GatewaySettings, settings
@@ -16,6 +19,42 @@ from guard_core.detector import EmbeddingBackend, PromptInjectionDetector
 from guard_core.pii_masker import PresidioBackend, StreamingPIIMasker
 from guard_core.rate_limiter import RateLimiter
 from guard_core.rule_loader import RuleLoader
+
+
+def _resolve_package_version() -> str:
+    try:
+        return importlib.metadata.version("llm-sec-gateway")
+    except importlib.metadata.PackageNotFoundError:
+        return "1.0.0"
+
+
+GATEWAY_VERSION = "1.0.0"
+
+
+def _check_admin_auth(request: Request, cfg: GatewaySettings) -> JSONResponse | None:
+    """Enforce constant-time admin key check when ``ADMIN_API_KEY`` is configured."""
+    expected = cfg.admin_api_key.strip()
+    if not expected:
+        return None
+
+    supplied = (request.headers.get("x-admin-key") or "").strip()
+    if not supplied:
+        auth_header = (request.headers.get("authorization") or "").strip()
+        if auth_header.lower().startswith("bearer "):
+            supplied = auth_header[7:].strip()
+
+    if not supplied or not secrets.compare_digest(supplied, expected):
+        return JSONResponse(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            content={
+                "error": {
+                    "message": "Unauthorized: valid X-Admin-Key or Bearer admin token required.",
+                    "type": "authentication_error",
+                    "code": "unauthorized",
+                }
+            },
+        )
+    return None
 
 
 def create_app(
@@ -34,6 +73,7 @@ def create_app(
     without monkeypatching global state.
     """
     cfg = app_settings or settings
+    _ = _resolve_package_version()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -135,7 +175,7 @@ def create_app(
     app = FastAPI(
         title="LLM Security Gateway",
         description="An OpenAI-compatible AI security firewall for Large Language Models.",
-        version="0.5.0",
+        version=GATEWAY_VERSION,
         lifespan=lifespan,
     )
 
@@ -163,15 +203,21 @@ def create_app(
             ),
             "rate_limit_enabled": active_limiter is not None,
             "audit_log_enabled": active_audit is not None,
+            "admin_auth_enabled": bool(cfg.admin_api_key.strip()),
             "rules_reload_count": loader.reload_count if loader is not None else 0,
         }
 
-    @app.get("/v1/audit/logs", tags=["Audit"])
+    @app.get("/v1/audit/logs", tags=["Audit"], response_model=None)
     async def list_audit_logs(
+        request: Request,
         limit: int = Query(default=50, ge=1, le=500),
         blocked_only: bool = Query(default=False),
         client_id: str | None = Query(default=None),
-    ) -> dict[str, object]:
+    ) -> Response | dict[str, object]:
+        auth_err = _check_admin_auth(request, cfg)
+        if auth_err is not None:
+            return auth_err
+
         active_audit: AuditDatabase | None = getattr(app.state, "audit_db", None)
         if active_audit is None:
             return {"enabled": False, "count": 0, "items": []}
@@ -182,8 +228,12 @@ def create_app(
         )
         return {"enabled": True, "count": len(items), "items": items}
 
-    @app.get("/v1/audit/summary", tags=["Audit"])
-    async def audit_summary() -> dict[str, object]:
+    @app.get("/v1/audit/summary", tags=["Audit"], response_model=None)
+    async def audit_summary(request: Request) -> Response | dict[str, object]:
+        auth_err = _check_admin_auth(request, cfg)
+        if auth_err is not None:
+            return auth_err
+
         active_audit: AuditDatabase | None = getattr(app.state, "audit_db", None)
         if active_audit is None:
             return {"enabled": False, "summary": {}}

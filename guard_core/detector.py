@@ -332,6 +332,40 @@ def _cosine_similarity(norm_a: Sequence[float], norm_b: Sequence[float]) -> floa
     return sum(a * b for a, b in zip(norm_a, norm_b, strict=False))
 
 
+_SEMANTIC_SEGMENT_MAX_CHARS = 220
+_SEMANTIC_SEGMENT_STRIDE = 180
+_SEMANTIC_MAX_SEGMENTS_PER_CANDIDATE = 32
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？.!?\n])\s*|\n+")
+
+
+def _split_for_semantic_matching(text: str) -> list[str]:
+    """Split long documents into sentence-level windows so localized injections aren't diluted."""
+    if len(text) <= _SEMANTIC_SEGMENT_MAX_CHARS:
+        return [text]
+
+    raw_sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(text) if s and s.strip()]
+    segments: list[str] = []
+    seen: set[str] = set()
+
+    for sent in raw_sentences:
+        if len(sent) <= _SEMANTIC_SEGMENT_MAX_CHARS:
+            if len(sent) >= 8 and sent not in seen:
+                seen.add(sent)
+                segments.append(sent)
+        else:
+            for start in range(0, len(sent), _SEMANTIC_SEGMENT_STRIDE):
+                window = sent[start : start + _SEMANTIC_SEGMENT_MAX_CHARS].strip()
+                if len(window) >= 8 and window not in seen:
+                    seen.add(window)
+                    segments.append(window)
+                if start + _SEMANTIC_SEGMENT_MAX_CHARS >= len(sent):
+                    break
+        if len(segments) >= _SEMANTIC_MAX_SEGMENTS_PER_CANDIDATE:
+            break
+
+    return segments[:_SEMANTIC_MAX_SEGMENTS_PER_CANDIDATE] if segments else [text[:_SEMANTIC_SEGMENT_MAX_CHARS]]
+
+
 @dataclass(frozen=True)
 class _AnchorVectorEntry:
     rule: SemanticRule
@@ -552,9 +586,14 @@ class PromptInjectionDetector:
         if not anchors:
             return None
 
+        expanded_pairs: list[tuple[DecodedCandidate, str]] = []
+        for cand in candidates:
+            for seg in _split_for_semantic_matching(cand.text):
+                expanded_pairs.append((cand, seg))
+
         try:
             backend = self._get_backend()
-            raw_vecs = backend.encode([c.text for c in candidates])
+            raw_vecs = backend.encode([seg for _, seg in expanded_pairs])
             cand_vecs = [_normalize_vector(v) for v in raw_vecs]
         except SemanticBackendUnavailableError as exc:
             if not self._semantic_unavailable_warned:
@@ -568,7 +607,7 @@ class PromptInjectionDetector:
         best_block: tuple[float, SemanticRule, DecodedCandidate] | None = None
         best_log: tuple[float, SemanticRule, DecodedCandidate] | None = None
 
-        for cand, cand_vec in zip(candidates, cand_vecs, strict=False):
+        for (cand, _), cand_vec in zip(expanded_pairs, cand_vecs, strict=False):
             for entry in anchors:
                 score = _cosine_similarity(cand_vec, entry.vector)
                 if score < entry.threshold:

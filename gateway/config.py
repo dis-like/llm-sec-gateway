@@ -35,8 +35,11 @@ class GatewaySettings(BaseSettings):
     rate_limit_window_seconds: float = 60.0
     default_rate_limit_qpm: int = 60
     default_max_input_chars: int = 12000
+    max_request_body_bytes: int = 2_097_152
+    trust_proxy_headers: bool = False
     enable_audit_log: bool = True
     audit_db_path: str = "data/audit.db"
+    admin_api_key: str = ""
 
 
 settings = GatewaySettings()
