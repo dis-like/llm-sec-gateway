@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -10,17 +11,20 @@ from fastapi import FastAPI
 
 from gateway.config import GatewaySettings, settings
 from gateway.proxy import router as proxy_router
+from guard_core.detector import EmbeddingBackend, PromptInjectionDetector
 from guard_core.rule_loader import RuleLoader
 
 
 def create_app(
     app_settings: GatewaySettings | None = None,
     http_client: httpx.AsyncClient | None = None,
+    detector: PromptInjectionDetector | None = None,
+    embedding_backend: EmbeddingBackend | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI gateway application.
 
-    Accepting optional ``app_settings`` and ``http_client`` enables clean
-    dependency injection for unit tests (e.g., ``httpx.MockTransport``)
+    Accepting optional ``app_settings``, ``http_client``, ``detector``, and
+    ``embedding_backend`` enables clean dependency injection for unit tests
     without monkeypatching global state.
     """
     cfg = app_settings or settings
@@ -28,7 +32,18 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.settings = cfg
-        app.state.rule_loader = RuleLoader(cfg.rules_file_path)
+        loader = RuleLoader(
+            cfg.rules_file_path,
+            min_check_interval_seconds=cfg.rules_reload_interval_seconds,
+        )
+        app.state.rule_loader = loader
+        app.state.detector = detector or PromptInjectionDetector(
+            rule_loader=loader,
+            enable_semantic=cfg.enable_semantic_detection,
+            embedding_model_name=cfg.embedding_model_name,
+            embedding_backend=embedding_backend,
+            auto_reload_on_inspect=True,
+        )
 
         owns_client = http_client is None
         client = http_client or httpx.AsyncClient(
@@ -44,28 +59,52 @@ def create_app(
             ),
         )
         app.state.http_client = client
+
+        stop_event = asyncio.Event()
+        watcher_task: asyncio.Task[None] | None = None
+        if cfg.rules_reload_interval_seconds > 0:
+            watcher_task = asyncio.create_task(
+                loader.watch_loop(cfg.rules_reload_interval_seconds, stop_event),
+                name="rules-hot-reload-watcher",
+            )
+        app.state.rules_watcher_task = watcher_task
+
         try:
             yield
         finally:
+            stop_event.set()
+            if watcher_task is not None:
+                watcher_task.cancel()
+                try:
+                    await watcher_task
+                except asyncio.CancelledError:
+                    pass
             if owns_client:
                 await client.aclose()
 
     app = FastAPI(
         title="LLM Security Gateway",
         description="An OpenAI-compatible AI security firewall for Large Language Models.",
-        version="0.2.0",
+        version="0.3.0",
         lifespan=lifespan,
     )
 
     @app.get("/health", tags=["System"])
     async def health_check() -> dict[str, object]:
         loader: RuleLoader | None = getattr(app.state, "rule_loader", None)
+        active_detector: PromptInjectionDetector | None = getattr(app.state, "detector", None)
         ruleset = loader.ruleset if loader is not None else None
         return {
             "status": "ok",
             "version": app.version,
+            "rules_version": ruleset.version if ruleset else None,
             "rules_loaded": len(ruleset.rules) if ruleset else 0,
             "pii_rules_loaded": len(ruleset.pii_rules) if ruleset else 0,
+            "semantic_rules_loaded": len(ruleset.semantic_rules) if ruleset else 0,
+            "semantic_detection_enabled": (
+                active_detector.semantic_enabled if active_detector is not None else False
+            ),
+            "rules_reload_count": loader.reload_count if loader is not None else 0,
         }
 
     app.include_router(proxy_router)

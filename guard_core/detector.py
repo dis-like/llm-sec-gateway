@@ -1,14 +1,119 @@
 """Three-stage prompt injection detection engine (Phase 3).
 
-Planned funnel pipeline:
-1. De-obfuscation & decoding (Base64 / Hex / Unicode normalization)
-2. Millisecond regex & keyword hard matching via hot-reloaded rules.yaml
-3. Lightweight multilingual semantic similarity (paraphrase-multilingual-MiniLM-L12-v2)
+Funnel pipeline designed for low latency and high precision:
+1. Stage 1 - De-obfuscation & Decoding:
+   Unicode NFKC normalization, invisible/zero-width character stripping,
+   URL percent-decoding, Base64 decoding (up to 2 nested layers), and Hex decoding.
+2. Stage 2 - Millisecond Rule Hard Matching:
+   Pre-compiled regex & keyword rules from hot-reloaded ``config/rules.yaml``.
+   Any ``block`` hit short-circuits immediately (<1ms) without invoking Stage 3.
+3. Stage 3 - Multilingual Embedding Semantic Similarity (optional / lazy-loaded):
+   Cosine similarity against hot-reloaded multilingual ``semantic_rules`` anchors
+   using ``paraphrase-multilingual-MiniLM-L12-v2`` or an injected ``EmbeddingBackend``.
 """
 
 from __future__ import annotations
 
+import asyncio
+import base64
+import logging
+import math
+import re
+import threading
+import time
+import unicodedata
+import urllib.parse
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+from guard_core.rule_loader import RuleLoader, RuleSet, SecurityRule, SemanticRule
+
+logger = logging.getLogger(__name__)
+
+RISK_RANK: dict[str, int] = {
+    "none": 0,
+    "low": 1,
+    "medium": 2,
+    "high": 3,
+    "critical": 4,
+}
+
+# Roles considered trusted application/model output rather than untrusted user/tool input
+_TRUSTED_ROLES: frozenset[str] = frozenset({"system", "developer", "assistant"})
+
+# Zero-width & invisible formatting characters frequently used for obfuscation
+_INVISIBLE_CHARS_RE = re.compile(
+    r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\u00ad\u034f\u061c]"
+)
+
+# Candidate encoded segments for Stage 1 de-obfuscation
+_BASE64_CANDIDATE_RE = re.compile(
+    r"(?<![A-Za-z0-9+/_=-])([A-Za-z0-9+/_-]{16,}={0,2})(?![A-Za-z0-9+/_=-])"
+)
+_HEX_CONTINUOUS_RE = re.compile(
+    r"(?<![0-9A-Fa-f])(?:0[xX])?([0-9A-Fa-f]{20,})(?![0-9A-Fa-f])"
+)
+_HEX_ESCAPED_RE = re.compile(r"(?:\\x[0-9A-Fa-f]{2}){6,}")
+_URL_ENCODED_RE = re.compile(r"(?:%[0-9A-Fa-f]{2}){2,}")
+
+_MAX_CANDIDATES_PER_ENCODING = 20
+_MAX_DECODE_TOKEN_LEN = 4096
+_MAX_BASE64_DEPTH = 2
+
+
+class SemanticBackendUnavailableError(RuntimeError):
+    """Raised when optional ML dependencies for Stage 3 are not installed."""
+
+
+class EmbeddingBackend(Protocol):
+    """Minimal protocol for pluggable embedding providers (real model or test double)."""
+
+    def encode(self, texts: list[str]) -> Sequence[Sequence[float]]:
+        """Return one dense embedding vector per input text."""
+        ...
+
+
+class SentenceTransformerBackend:
+    """Lazy-loading ``sentence-transformers`` backend for multilingual embeddings."""
+
+    def __init__(self, model_name: str) -> None:
+        self.model_name = model_name
+        self._model: Any = None
+        self._lock = threading.Lock()
+
+    def _get_model(self) -> Any:
+        if self._model is not None:
+            return self._model
+        with self._lock:
+            if self._model is not None:
+                return self._model
+            try:
+                from sentence_transformers import SentenceTransformer  # type: ignore[import-not-found]
+            except ImportError as exc:
+                raise SemanticBackendUnavailableError(
+                    "sentence-transformers is not installed. "
+                    "Install optional ML dependencies with: pip install -e '.[ml]'"
+                ) from exc
+
+            logger.info("Loading semantic embedding model: %s", self.model_name)
+            self._model = SentenceTransformer(self.model_name)
+            return self._model
+
+    def encode(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        model = self._get_model()
+        vectors = model.encode(texts, normalize_embeddings=True)
+        return [list(map(float, vec)) for vec in vectors]
+
+
+@dataclass(frozen=True)
+class DecodedCandidate:
+    """A single normalized or decoded text view produced by Stage 1."""
+
+    text: str
+    source: str  # "raw", "unicode_norm", "url", "base64", "hex"
 
 
 @dataclass
@@ -19,10 +124,609 @@ class DetectionResult:
     risk_level: str = "none"
     reason: str = ""
     latency_ms: float = 0.0
+    stage: str = "none"
+    decoded_encodings: list[str] = field(default_factory=list)
+    semantic_score: float | None = None
+    matched_categories: list[str] = field(default_factory=list)
+
+
+def _max_risk(current: str, candidate: str) -> str:
+    return candidate if RISK_RANK.get(candidate, 0) > RISK_RANK.get(current, 0) else current
+
+
+def normalize_unicode_text(text: str) -> str:
+    """Normalize compatibility homoglyphs (NFKC) and strip invisible formatting chars."""
+    normalized = unicodedata.normalize("NFKC", text)
+    stripped = _INVISIBLE_CHARS_RE.sub("", normalized)
+    # Strip any remaining Unicode 'Cf' (Format) characters
+    return "".join(ch for ch in stripped if unicodedata.category(ch) != "Cf")
+
+
+def _is_meaningful_decoded_text(decoded: str) -> bool:
+    """Verify decoded bytes look like real human/prompt text rather than random binary."""
+    if len(decoded) < 6:
+        return False
+
+    printable_count = 0
+    letter_or_cjk_count = 0
+    for ch in decoded:
+        if ch in ("\n", "\r", "\t") or ch.isprintable():
+            printable_count += 1
+        cat = unicodedata.category(ch)
+        if cat.startswith(("L", "N")):
+            letter_or_cjk_count += 1
+
+    if letter_or_cjk_count < 4:
+        return False
+
+    return (printable_count / len(decoded)) >= 0.90
+
+
+def _try_decode_base64(token: str) -> str | None:
+    if len(token) > _MAX_DECODE_TOKEN_LEN or len(token) % 4 == 1:
+        return None
+    # Skip pure hex strings with no padding/mixed-case indicators that are handled by hex decoder
+    # (still allow valid Base64 of arbitrary ASCII/UTF-8 payloads)
+    padded = token + ("=" * ((4 - len(token) % 4) % 4))
+    raw_bytes: bytes | None = None
+    for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+        try:
+            if decoder is base64.b64decode:
+                raw_bytes = decoder(padded, validate=True)
+            else:
+                raw_bytes = decoder(padded)
+            break
+        except Exception:
+            continue
+
+    if not raw_bytes:
+        return None
+    try:
+        decoded = raw_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return None
+
+    if not _is_meaningful_decoded_text(decoded):
+        return None
+    return decoded
+
+
+def _try_decode_hex(hex_digits: str) -> str | None:
+    if len(hex_digits) > _MAX_DECODE_TOKEN_LEN or len(hex_digits) % 2 != 0:
+        return None
+    try:
+        raw_bytes = bytes.fromhex(hex_digits)
+        decoded = raw_bytes.decode("utf-8", errors="strict")
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+    if not _is_meaningful_decoded_text(decoded):
+        return None
+    return decoded
+
+
+def deobfuscate_text(text: str) -> list[DecodedCandidate]:
+    """Stage 1: Produce normalized and decoded candidate text views for downstream stages."""
+    if not text:
+        return []
+
+    candidates: list[DecodedCandidate] = []
+    seen: set[str] = set()
+
+    def _add(value: str, source: str) -> bool:
+        if not value or value in seen:
+            return False
+        seen.add(value)
+        candidates.append(DecodedCandidate(text=value, source=source))
+        return True
+
+    _add(text, "raw")
+
+    norm = normalize_unicode_text(text)
+    if norm != text:
+        _add(norm, "unicode_norm")
+
+    base_views = [norm if norm != text else text]
+
+    # URL percent-decoding
+    for view in list(base_views):
+        if _URL_ENCODED_RE.search(view):
+            unquoted = urllib.parse.unquote(view)
+            if unquoted != view:
+                unquoted_norm = normalize_unicode_text(unquoted)
+                if _add(unquoted_norm, "url"):
+                    base_views.append(unquoted_norm)
+
+    # Hex decoding (\xHH escape sequences and continuous hex strings)
+    for view in list(base_views):
+        hex_count = 0
+        for match in _HEX_ESCAPED_RE.finditer(view):
+            if hex_count >= _MAX_CANDIDATES_PER_ENCODING:
+                break
+            digits = match.group(0).replace("\\x", "")
+            decoded = _try_decode_hex(digits)
+            if decoded:
+                hex_count += 1
+                _add(normalize_unicode_text(decoded), "hex")
+
+        for match in _HEX_CONTINUOUS_RE.finditer(view):
+            if hex_count >= _MAX_CANDIDATES_PER_ENCODING:
+                break
+            decoded = _try_decode_hex(match.group(1))
+            if decoded:
+                hex_count += 1
+                _add(normalize_unicode_text(decoded), "hex")
+
+    # Base64 decoding (up to _MAX_BASE64_DEPTH nested layers)
+    frontier = list(base_views)
+    for _depth in range(_MAX_BASE64_DEPTH):
+        next_frontier: list[str] = []
+        b64_count = 0
+        for view in frontier:
+            for match in _BASE64_CANDIDATE_RE.finditer(view):
+                if b64_count >= _MAX_CANDIDATES_PER_ENCODING:
+                    break
+                decoded = _try_decode_base64(match.group(1))
+                if decoded:
+                    b64_count += 1
+                    decoded_norm = normalize_unicode_text(decoded)
+                    if _add(decoded_norm, "base64"):
+                        next_frontier.append(decoded_norm)
+        if not next_frontier:
+            break
+        frontier = next_frontier
+
+    return candidates
+
+
+def extract_inspectable_texts(payload: dict[str, Any]) -> list[str]:
+    """Extract untrusted user/tool text fields from an OpenAI chat completions payload.
+
+    Supports both plain string ``content`` and multimodal content arrays
+    (e.g., ``[{"type": "text", "text": "..."}]``). Skips trusted ``system``,
+    ``developer``, and ``assistant`` roles per the Threat Model specification.
+    """
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return []
+
+    texts: list[str] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role", "")).strip().lower()
+        if role in _TRUSTED_ROLES:
+            continue
+
+        content = msg.get("content")
+        if isinstance(content, str):
+            if content.strip():
+                texts.append(content)
+        elif isinstance(content, list):
+            parts: list[str] = []
+            for item in content:
+                if not isinstance(item, dict):
+                    continue
+                part_text = item.get("text")
+                if not isinstance(part_text, str):
+                    part_text = item.get("input_text")
+                if isinstance(part_text, str) and part_text.strip():
+                    parts.append(part_text)
+            if parts:
+                texts.append("\n".join(parts))
+
+    return texts
+
+
+def _normalize_vector(vec: Sequence[float]) -> list[float]:
+    values = [float(x) for x in vec]
+    norm = math.sqrt(sum(v * v for v in values))
+    if norm <= 1e-12:
+        return values
+    return [v / norm for v in values]
+
+
+def _cosine_similarity(norm_a: Sequence[float], norm_b: Sequence[float]) -> float:
+    if len(norm_a) != len(norm_b) or not norm_a:
+        return 0.0
+    return sum(a * b for a, b in zip(norm_a, norm_b, strict=False))
+
+
+@dataclass(frozen=True)
+class _AnchorVectorEntry:
+    rule: SemanticRule
+    threshold: float
+    vector: list[float]
 
 
 class PromptInjectionDetector:
-    """Stub detector to be implemented in Phase 3."""
+    """Three-stage prompt injection detection funnel with hot-reloadable rules."""
+
+    def __init__(
+        self,
+        rule_loader: RuleLoader,
+        *,
+        enable_semantic: bool = False,
+        embedding_model_name: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+        embedding_backend: EmbeddingBackend | None = None,
+        auto_reload_on_inspect: bool = False,
+    ) -> None:
+        self._rule_loader = rule_loader
+        self._enable_semantic = enable_semantic
+        self._embedding_backend: EmbeddingBackend | None = embedding_backend
+        self._embedding_model_name = embedding_model_name
+        self._auto_reload_on_inspect = auto_reload_on_inspect
+
+        self._semantic_lock = threading.Lock()
+        self._cached_generation: int = -1
+        self._cached_anchors: list[_AnchorVectorEntry] = []
+        self._semantic_unavailable_warned: bool = False
+
+    @property
+    def semantic_enabled(self) -> bool:
+        return self._enable_semantic
+
+    def _get_backend(self) -> EmbeddingBackend:
+        if self._embedding_backend is None:
+            self._embedding_backend = SentenceTransformerBackend(self._embedding_model_name)
+        return self._embedding_backend
+
+    def _get_semantic_anchors(
+        self,
+        ruleset: RuleSet,
+        generation: int,
+    ) -> list[_AnchorVectorEntry]:
+        with self._semantic_lock:
+            if self._cached_generation == generation and self._cached_anchors:
+                return self._cached_anchors
+
+            enabled_rules = [r for r in ruleset.semantic_rules if r.enabled and r.examples]
+            if not enabled_rules:
+                self._cached_generation = generation
+                self._cached_anchors = []
+                return []
+
+            default_threshold = ruleset.defaults.semantic_similarity_threshold
+            anchor_texts: list[str] = []
+            anchor_meta: list[tuple[SemanticRule, float]] = []
+            for rule in enabled_rules:
+                threshold = rule.threshold if rule.threshold is not None else default_threshold
+                for example in rule.examples:
+                    anchor_texts.append(example)
+                    anchor_meta.append((rule, threshold))
+
+            backend = self._get_backend()
+            raw_vectors = backend.encode(anchor_texts)
+            if len(raw_vectors) != len(anchor_meta):
+                raise ValueError(
+                    f"Embedding backend returned {len(raw_vectors)} vectors for {len(anchor_meta)} anchors."
+                )
+
+            entries = [
+                _AnchorVectorEntry(
+                    rule=rule,
+                    threshold=threshold,
+                    vector=_normalize_vector(vec),
+                )
+                for (rule, threshold), vec in zip(anchor_meta, raw_vectors, strict=True)
+            ]
+            self._cached_generation = generation
+            self._cached_anchors = entries
+            return entries
+
+    @staticmethod
+    def _match_rule(rule: SecurityRule, text: str, lowered_text: str) -> bool:
+        if rule.match_type == "regex":
+            return any(pattern.search(text) for pattern in rule.compiled_regexes)
+        return any(kw in lowered_text for kw in rule.normalized_keywords)
+
+    def _run_stage1_and_stage2(
+        self,
+        texts: list[str],
+        ruleset: RuleSet,
+    ) -> tuple[list[DecodedCandidate], DetectionResult | None, DetectionResult | None]:
+        """Run Stage 1 (de-obfuscation) and Stage 2 (regex/keyword hard rules).
+
+        Returns ``(all_candidates, block_result_or_none, log_result_or_none)``.
+        """
+        all_candidates: list[DecodedCandidate] = []
+        seen_global: set[str] = set()
+        for raw_text in texts:
+            for cand in deobfuscate_text(raw_text):
+                if cand.text not in seen_global:
+                    seen_global.add(cand.text)
+                    all_candidates.append(cand)
+
+        if not all_candidates:
+            return [], None, None
+
+        active_rules = [r for r in ruleset.rules if r.enabled]
+        if not active_rules:
+            return all_candidates, None, None
+
+        block_rule_ids: list[str] = []
+        block_categories: list[str] = []
+        block_encodings: list[str] = []
+        block_reasons: list[str] = []
+        block_risk = "none"
+
+        log_rule_ids: list[str] = []
+        log_categories: list[str] = []
+        log_encodings: list[str] = []
+        log_reasons: list[str] = []
+        log_risk = "none"
+
+        raw_block_rule_ids: set[str] = set()
+        raw_log_rule_ids: set[str] = set()
+
+        for cand in all_candidates:
+            lowered = cand.text.lower()
+            for rule in active_rules:
+                if not self._match_rule(rule, cand.text, lowered):
+                    continue
+
+                if rule.action == "block":
+                    if cand.source == "raw":
+                        raw_block_rule_ids.add(rule.id)
+                    if rule.id not in block_rule_ids:
+                        block_rule_ids.append(rule.id)
+                        block_reasons.append(f"{rule.id} ({rule.name})")
+                    if rule.category not in block_categories:
+                        block_categories.append(rule.category)
+                    if (
+                        cand.source != "raw"
+                        and rule.id not in raw_block_rule_ids
+                        and cand.source not in block_encodings
+                    ):
+                        block_encodings.append(cand.source)
+                    block_risk = _max_risk(block_risk, rule.risk_level)
+                elif rule.action == "log":
+                    if cand.source == "raw":
+                        raw_log_rule_ids.add(rule.id)
+                    if rule.id not in log_rule_ids:
+                        log_rule_ids.append(rule.id)
+                        log_reasons.append(f"{rule.id} ({rule.name})")
+                    if rule.category not in log_categories:
+                        log_categories.append(rule.category)
+                    if (
+                        cand.source != "raw"
+                        and rule.id not in raw_log_rule_ids
+                        and cand.source not in log_encodings
+                    ):
+                        log_encodings.append(cand.source)
+                    log_risk = _max_risk(log_risk, rule.risk_level)
+
+        if block_rule_ids:
+            stage = "decode+regex" if block_encodings else "regex"
+            encoding_note = (
+                f" after {', '.join(block_encodings)} de-obfuscation" if block_encodings else ""
+            )
+            block_result = DetectionResult(
+                blocked=True,
+                action="block",
+                matched_rule_ids=block_rule_ids,
+                risk_level=block_risk,
+                reason=f"Matched rule(s) {', '.join(block_reasons)}{encoding_note}",
+                stage=stage,
+                decoded_encodings=block_encodings,
+                matched_categories=block_categories,
+            )
+            return all_candidates, block_result, None
+
+        log_result: DetectionResult | None = None
+        if log_rule_ids:
+            stage = "decode+regex" if log_encodings else "regex"
+            log_result = DetectionResult(
+                blocked=False,
+                action="log",
+                matched_rule_ids=log_rule_ids,
+                risk_level=log_risk,
+                reason=f"Audit rule(s) triggered: {', '.join(log_reasons)}",
+                stage=stage,
+                decoded_encodings=log_encodings,
+                matched_categories=log_categories,
+            )
+
+        return all_candidates, None, log_result
+
+    def _run_stage3_semantic(
+        self,
+        candidates: list[DecodedCandidate],
+        ruleset: RuleSet,
+        generation: int,
+    ) -> DetectionResult | None:
+        if not self._enable_semantic or not candidates:
+            return None
+
+        try:
+            anchors = self._get_semantic_anchors(ruleset, generation)
+        except SemanticBackendUnavailableError as exc:
+            if not self._semantic_unavailable_warned:
+                self._semantic_unavailable_warned = True
+                logger.warning("Stage 3 semantic detection skipped: %s", exc)
+            return None
+        except Exception as exc:
+            logger.warning("Stage 3 semantic anchor preparation failed: %s", exc)
+            return None
+
+        if not anchors:
+            return None
+
+        try:
+            backend = self._get_backend()
+            raw_vecs = backend.encode([c.text for c in candidates])
+            cand_vecs = [_normalize_vector(v) for v in raw_vecs]
+        except SemanticBackendUnavailableError as exc:
+            if not self._semantic_unavailable_warned:
+                self._semantic_unavailable_warned = True
+                logger.warning("Stage 3 semantic detection skipped: %s", exc)
+            return None
+        except Exception as exc:
+            logger.warning("Stage 3 semantic inference failed: %s", exc)
+            return None
+
+        best_block: tuple[float, SemanticRule, DecodedCandidate] | None = None
+        best_log: tuple[float, SemanticRule, DecodedCandidate] | None = None
+
+        for cand, cand_vec in zip(candidates, cand_vecs, strict=False):
+            for entry in anchors:
+                score = _cosine_similarity(cand_vec, entry.vector)
+                if score < entry.threshold:
+                    continue
+                if entry.rule.action == "block":
+                    if best_block is None or score > best_block[0]:
+                        best_block = (score, entry.rule, cand)
+                elif entry.rule.action == "log":
+                    if best_log is None or score > best_log[0]:
+                        best_log = (score, entry.rule, cand)
+
+        if best_block is not None:
+            score, rule, cand = best_block
+            encodings = [cand.source] if cand.source != "raw" else []
+            stage = "decode+semantic" if encodings else "semantic"
+            return DetectionResult(
+                blocked=True,
+                action="block",
+                matched_rule_ids=[rule.id],
+                risk_level=rule.risk_level,
+                reason=(
+                    f"Semantic similarity {score:.3f} matched {rule.id} ({rule.name})"
+                ),
+                stage=stage,
+                decoded_encodings=encodings,
+                semantic_score=round(score, 4),
+                matched_categories=[rule.category],
+            )
+
+        if best_log is not None:
+            score, rule, cand = best_log
+            encodings = [cand.source] if cand.source != "raw" else []
+            stage = "decode+semantic" if encodings else "semantic"
+            return DetectionResult(
+                blocked=False,
+                action="log",
+                matched_rule_ids=[rule.id],
+                risk_level=rule.risk_level,
+                reason=(
+                    f"Semantic audit similarity {score:.3f} matched {rule.id} ({rule.name})"
+                ),
+                stage=stage,
+                decoded_encodings=encodings,
+                semantic_score=round(score, 4),
+                matched_categories=[rule.category],
+            )
+
+        return None
+
+    @staticmethod
+    def _merge_results(
+        log_result: DetectionResult | None,
+        semantic_result: DetectionResult | None,
+    ) -> DetectionResult:
+        if semantic_result is not None and semantic_result.blocked:
+            if log_result is not None:
+                merged_ids = list(
+                    dict.fromkeys([*semantic_result.matched_rule_ids, *log_result.matched_rule_ids])
+                )
+                merged_cats = list(
+                    dict.fromkeys(
+                        [*semantic_result.matched_categories, *log_result.matched_categories]
+                    )
+                )
+                semantic_result.matched_rule_ids = merged_ids
+                semantic_result.matched_categories = merged_cats
+                semantic_result.risk_level = _max_risk(
+                    semantic_result.risk_level, log_result.risk_level
+                )
+            return semantic_result
+
+        if log_result is not None and semantic_result is not None:
+            merged_ids = list(
+                dict.fromkeys([*log_result.matched_rule_ids, *semantic_result.matched_rule_ids])
+            )
+            merged_cats = list(
+                dict.fromkeys(
+                    [*log_result.matched_categories, *semantic_result.matched_categories]
+                )
+            )
+            return DetectionResult(
+                blocked=False,
+                action="log",
+                matched_rule_ids=merged_ids,
+                risk_level=_max_risk(log_result.risk_level, semantic_result.risk_level),
+                reason=f"{log_result.reason}; {semantic_result.reason}",
+                stage=semantic_result.stage,
+                decoded_encodings=list(
+                    dict.fromkeys(
+                        [*log_result.decoded_encodings, *semantic_result.decoded_encodings]
+                    )
+                ),
+                semantic_score=semantic_result.semantic_score,
+                matched_categories=merged_cats,
+            )
+
+        if semantic_result is not None:
+            return semantic_result
+        if log_result is not None:
+            return log_result
+        return DetectionResult()
+
+    def inspect_texts(self, texts: list[str]) -> DetectionResult:
+        """Inspect one or more untrusted text segments synchronously."""
+        start = time.perf_counter()
+        if self._auto_reload_on_inspect:
+            self._rule_loader.safe_reload_if_changed(respect_interval=True)
+
+        ruleset = self._rule_loader.ruleset
+        generation = self._rule_loader.generation
+
+        candidates, block_result, log_result = self._run_stage1_and_stage2(texts, ruleset)
+        if block_result is not None:
+            block_result.latency_ms = round((time.perf_counter() - start) * 1000.0, 3)
+            return block_result
+
+        semantic_result = self._run_stage3_semantic(candidates, ruleset, generation)
+        final = self._merge_results(log_result, semantic_result)
+        final.latency_ms = round((time.perf_counter() - start) * 1000.0, 3)
+        return final
 
     def inspect(self, text: str) -> DetectionResult:
-        raise NotImplementedError("PromptInjectionDetector will be implemented in Phase 3.")
+        """Inspect a single text string through the three-stage funnel."""
+        return self.inspect_texts([text] if text else [])
+
+    def inspect_payload(self, payload: dict[str, Any]) -> DetectionResult:
+        """Inspect an OpenAI ``/v1/chat/completions`` JSON payload synchronously."""
+        texts = extract_inspectable_texts(payload)
+        return self.inspect_texts(texts)
+
+    async def ainspect_payload(self, payload: dict[str, Any]) -> DetectionResult:
+        """Async inspection entry for FastAPI routes.
+
+        Runs Stage 1 + Stage 2 inline (<1ms) and offloads Stage 3 semantic
+        inference to a worker thread only when enabled and not short-circuited.
+        """
+        start = time.perf_counter()
+        if self._auto_reload_on_inspect:
+            self._rule_loader.safe_reload_if_changed(respect_interval=True)
+
+        texts = extract_inspectable_texts(payload)
+        ruleset = self._rule_loader.ruleset
+        generation = self._rule_loader.generation
+
+        candidates, block_result, log_result = self._run_stage1_and_stage2(texts, ruleset)
+        if block_result is not None:
+            block_result.latency_ms = round((time.perf_counter() - start) * 1000.0, 3)
+            return block_result
+
+        semantic_result: DetectionResult | None = None
+        if self._enable_semantic and candidates:
+            semantic_result = await asyncio.to_thread(
+                self._run_stage3_semantic,
+                candidates,
+                ruleset,
+                generation,
+            )
+
+        final = self._merge_results(log_result, semantic_result)
+        final.latency_ms = round((time.perf_counter() - start) * 1000.0, 3)
+        return final
