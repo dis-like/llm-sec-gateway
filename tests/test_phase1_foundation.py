@@ -75,7 +75,7 @@ def test_rule_loader_detects_mtime_change(tmp_path: Path) -> None:
     assert loader.ruleset.version == "1.1"
 
 
-def test_health_endpoint_and_proxy_stub() -> None:
+def test_health_endpoint() -> None:
     app = create_app()
     with TestClient(app) as client:
         resp = client.get("/health")
@@ -84,9 +84,3 @@ def test_health_endpoint_and_proxy_stub() -> None:
         assert body["status"] == "ok"
         assert body["rules_loaded"] >= 6
         assert body["pii_rules_loaded"] >= 4
-
-        proxy_resp = client.post(
-            "/v1/chat/completions",
-            json={"model": "deepseek-chat", "messages": [{"role": "user", "content": "hi"}]},
-        )
-        assert proxy_resp.status_code == 501

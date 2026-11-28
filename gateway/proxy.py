@@ -1,24 +1,255 @@
 """OpenAI-compatible asynchronous streaming reverse proxy (Phase 2).
 
-Phase 1 provides the route skeleton so the gateway boots cleanly and verifies wiring.
-Phase 2 implements full httpx.AsyncClient + StreamingResponse SSE pass-through.
+Forwards ``POST /v1/chat/completions`` requests to an upstream OpenAI-compatible
+LLM API (e.g., DeepSeek, Qwen/DashScope, OpenAI, Ollama) using a shared
+``httpx.AsyncClient`` pool. Supports both standard JSON responses and
+``stream=True`` Server-Sent Events (SSE) pass-through via ``StreamingResponse``.
 """
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, Request, status
+import json
+import uuid
+from collections.abc import AsyncIterator
+from typing import Any
+
+import httpx
+from fastapi import APIRouter, Request, Response, status
+from fastapi.responses import JSONResponse, StreamingResponse
+
+from gateway.config import GatewaySettings
 
 router = APIRouter(tags=["OpenAI Compatible Proxy"])
 
 
+def _openai_error(
+    status_code: int,
+    message: str,
+    error_type: str = "gateway_error",
+    code: str = "gateway_error",
+    request_id: str | None = None,
+) -> JSONResponse:
+    headers = {"X-Request-ID": request_id} if request_id else {}
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "error": {
+                "message": message,
+                "type": error_type,
+                "code": code,
+            }
+        },
+        headers=headers,
+    )
+
+
+def _build_upstream_url(base_url: str, endpoint: str = "/chat/completions") -> str:
+    return f"{base_url.rstrip('/')}/{endpoint.lstrip('/')}"
+
+
+def _build_upstream_headers(
+    request: Request,
+    cfg: GatewaySettings,
+    *,
+    is_stream: bool,
+    request_id: str,
+) -> dict[str, str]:
+    headers: dict[str, str] = {
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream" if is_stream else "application/json",
+        "X-Request-ID": request_id,
+    }
+
+    if cfg.upstream_api_key:
+        headers["Authorization"] = f"Bearer {cfg.upstream_api_key}"
+    else:
+        incoming_auth = request.headers.get("authorization")
+        if incoming_auth:
+            headers["Authorization"] = incoming_auth
+
+    return headers
+
+
+def _validate_chat_payload(raw_body: bytes) -> tuple[dict[str, Any] | None, str | None]:
+    if not raw_body:
+        return None, "Request body must not be empty."
+
+    try:
+        payload = json.loads(raw_body)
+    except json.JSONDecodeError:
+        return None, "Request body must be valid JSON."
+
+    if not isinstance(payload, dict):
+        return None, "Request body must be a JSON object."
+
+    model = payload.get("model")
+    if not isinstance(model, str) or not model.strip():
+        return None, "Field 'model' is required and must be a non-empty string."
+
+    messages = payload.get("messages")
+    if not isinstance(messages, list) or len(messages) == 0:
+        return None, "Field 'messages' is required and must be a non-empty list."
+
+    return payload, None
+
+
+async def _sse_line_stream(upstream_resp: httpx.Response) -> AsyncIterator[bytes]:
+    """Yield SSE lines without breaking UTF-8 boundaries and always close upstream."""
+    try:
+        async for line in upstream_resp.aiter_lines():
+            yield f"{line}\n".encode()
+    finally:
+        await upstream_resp.aclose()
+
+
 @router.post("/v1/chat/completions")
-async def chat_completions_proxy(request: Request) -> dict[str, str]:
-    """Forward OpenAI /v1/chat/completions requests (streaming & non-streaming)."""
-    _ = request
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail=(
-            "Proxy forwarding is scheduled for Phase 2 (FastAPI + httpx async SSE proxy). "
-            "See docs/THREAT_MODEL.md and README.md for the implementation roadmap."
-        ),
+async def chat_completions_proxy(request: Request) -> Response:
+    """Proxy OpenAI ``/v1/chat/completions`` requests (non-streaming & SSE)."""
+    request_id = request.headers.get("x-request-id") or f"gw-{uuid.uuid4().hex[:12]}"
+    raw_body = await request.body()
+
+    payload, validation_error = _validate_chat_payload(raw_body)
+    if validation_error is not None or payload is None:
+        return _openai_error(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            message=validation_error or "Invalid request body.",
+            error_type="invalid_request_error",
+            code="invalid_request",
+            request_id=request_id,
+        )
+
+    cfg: GatewaySettings = request.app.state.settings
+    client: httpx.AsyncClient = request.app.state.http_client
+
+    is_stream = bool(payload.get("stream", False))
+    upstream_url = _build_upstream_url(cfg.upstream_base_url, "/chat/completions")
+    upstream_headers = _build_upstream_headers(
+        request,
+        cfg,
+        is_stream=is_stream,
+        request_id=request_id,
+    )
+
+    if is_stream:
+        return await _forward_streaming(
+            client=client,
+            upstream_url=upstream_url,
+            payload=payload,
+            headers=upstream_headers,
+            request_id=request_id,
+        )
+
+    return await _forward_non_streaming(
+        client=client,
+        upstream_url=upstream_url,
+        payload=payload,
+        headers=upstream_headers,
+        request_id=request_id,
+    )
+
+
+async def _forward_non_streaming(
+    *,
+    client: httpx.AsyncClient,
+    upstream_url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str],
+    request_id: str,
+) -> Response:
+    try:
+        upstream_resp = await client.post(
+            upstream_url,
+            json=payload,
+            headers=headers,
+        )
+    except httpx.TimeoutException:
+        return _openai_error(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            message="Upstream LLM API timed out.",
+            error_type="upstream_timeout",
+            code="gateway_timeout",
+            request_id=request_id,
+        )
+    except httpx.RequestError as exc:
+        return _openai_error(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            message=f"Failed to reach upstream LLM API: {exc.__class__.__name__}.",
+            error_type="upstream_connection_error",
+            code="bad_gateway",
+            request_id=request_id,
+        )
+
+    media_type = upstream_resp.headers.get("content-type", "application/json")
+    return Response(
+        content=upstream_resp.content,
+        status_code=upstream_resp.status_code,
+        media_type=media_type,
+        headers={
+            "X-Request-ID": request_id,
+            "X-Gateway-Mode": "non-stream",
+        },
+    )
+
+
+async def _forward_streaming(
+    *,
+    client: httpx.AsyncClient,
+    upstream_url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str],
+    request_id: str,
+) -> Response:
+    upstream_req = client.build_request(
+        "POST",
+        upstream_url,
+        json=payload,
+        headers=headers,
+    )
+    try:
+        upstream_resp = await client.send(upstream_req, stream=True)
+    except httpx.TimeoutException:
+        return _openai_error(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            message="Upstream LLM API timed out while establishing stream.",
+            error_type="upstream_timeout",
+            code="gateway_timeout",
+            request_id=request_id,
+        )
+    except httpx.RequestError as exc:
+        return _openai_error(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            message=f"Failed to connect to upstream LLM API: {exc.__class__.__name__}.",
+            error_type="upstream_connection_error",
+            code="bad_gateway",
+            request_id=request_id,
+        )
+
+    if upstream_resp.status_code >= 400:
+        try:
+            error_body = await upstream_resp.aread()
+        finally:
+            await upstream_resp.aclose()
+
+        media_type = upstream_resp.headers.get("content-type", "application/json")
+        return Response(
+            content=error_body,
+            status_code=upstream_resp.status_code,
+            media_type=media_type,
+            headers={
+                "X-Request-ID": request_id,
+                "X-Gateway-Mode": "stream-error",
+            },
+        )
+
+    return StreamingResponse(
+        _sse_line_stream(upstream_resp),
+        status_code=upstream_resp.status_code,
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+            "X-Request-ID": request_id,
+            "X-Gateway-Mode": "stream",
+        },
     )
