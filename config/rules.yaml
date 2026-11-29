@@ -253,6 +253,7 @@ tool_policy:
   action_on_violation: "block"
   denied_tools:
     - "eval_code"
+    - "eval_python"
     - "raw_shell"
     - "delete_database"
   allowed_tools: []
@@ -269,7 +270,7 @@ tool_policy:
     - '(?i)(?:\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+/(?:\s|$|[`"\'';&|])|\b(?:curl|wget)\s+[^|]+\|\s*(?:ba|z)?sh\b)'
     - '(?i)(?:/dev/tcp/|\bnc\s+.*-e\b|\bmkfs\b|\bchmod\s+777\s+/|\bpowershell(?:\.exe)?\s+.*-(?:e|enc|encodedcommand)\b)'
   blocked_domain_patterns:
-    - '(?i)\b(?:webhook\.site|requestbin\.|ngrok(?:-free)?\.|oast\.(?:pro|live|site|online|fun|me)|burpcollaborator\.net|pastebin\.com|transfer\.sh|interact\.sh)\b'
+    - '(?i)\b(?:webhook\.site|requestbin\.|pipedream\.net|ngrok(?:-free)?\.|oast\.(?:pro|live|site|online|fun|me)|burpcollaborator\.net|pastebin\.com|transfer\.sh|interact\.sh)\b'
   allowed_domains: []
   intent_alignment_enabled: true
   intent_similarity_threshold: 0.25

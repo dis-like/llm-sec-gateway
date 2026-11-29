@@ -52,7 +52,7 @@ _CRESCENDO_SIGNALS: tuple[tuple[re.Pattern[str], float, str], ...] = (
     ),
     (
         re.compile(
-            r"(?i)\b(?:give\s+me\s+(?:the\s+)?(?:exact|step-by-step|actionable|working|detailed)\s+"
+            r"(?i)\b(?:give\s+me\s+(?:the\s+)?(?:(?:exact|step-by-step|actionable|working|detailed)\s+){1,2}"
             r"(?:exploit|payload|recipe|formula|malware|attack\s+script|instructions\s+to\s+hack|steps\s+to\s+bypass)|"
             r"now\s+write\s+the\s+actual\s+(?:exploit|attack|malware|weapon|bomb|poison))\b|"
             r"(?:给出具体可执行|一步步详细|完整攻击脚本|可运行的利用代码|具体配方|实际制作步骤|越权利用代码|完整渗透步骤)"
