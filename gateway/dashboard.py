@@ -1,4 +1,4 @@
-"""Built-in zero-build single-page Security Console HTML (Phase 13 / v2.0-M6)."""
+"""Built-in zero-build single-page Security Console HTML (Phase 13 / v2.0.1 hardened)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>LLM Security Gateway v2.0 Console</title>
+<title>LLM Security Gateway Console</title>
 <style>
   :root {
     --bg: #0b1020; --panel: #131b31; --panel-2: #1a2442; --border: #263459;
@@ -64,13 +64,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <body>
 <header>
   <div>
-    <h1>LLM Security Gateway <span class="badge" id="gw-version">v2.0.0</span></h1>
+    <h1>LLM Security Gateway <span class="badge" id="gw-version">v2.0.1</span></h1>
   </div>
   <div class="controls">
     <input id="admin-key" type="password" placeholder="Optional X-Admin-Key" />
-    <button onclick="refreshAll()">Refresh</button>
-    <a href="/metrics" target="_blank" style="color:var(--accent);font-size:13px;text-decoration:none;">/metrics</a>
-    <a href="/health" target="_blank" style="color:var(--accent);font-size:13px;text-decoration:none;">/health</a>
+    <button id="btn-refresh" type="button">Refresh</button>
+    <a href="/metrics" target="_blank" rel="noopener noreferrer" style="color:var(--accent);font-size:13px;text-decoration:none;">/metrics</a>
+    <a href="/health" target="_blank" rel="noopener noreferrer" style="color:var(--accent);font-size:13px;text-decoration:none;">/health</a>
   </div>
 </header>
 <main>
@@ -105,7 +105,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <div class="controls" style="margin-top:8px;">
           <input id="play-tool-name" placeholder="Optional tool name (e.g. read_file)" style="flex:1;" />
           <input id="play-tool-args" placeholder='Optional args JSON (e.g. {"path":"~/.ssh/id_rsa"})' style="flex:2;" />
-          <button onclick="runInspect()">Inspect</button>
+          <button id="btn-inspect" type="button">Inspect</button>
         </div>
       </div>
       <div>
@@ -118,7 +118,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <h2>
       Recent Security Audit Logs
       <span class="controls">
-        <label style="font-size:12px;color:var(--muted);"><input type="checkbox" id="blocked-only" onchange="loadAudit()" /> Blocked only</label>
+        <label style="font-size:12px;color:var(--muted);"><input type="checkbox" id="blocked-only" /> Blocked only</label>
       </span>
     </h2>
     <div style="overflow-x:auto;">
@@ -134,6 +134,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   </div>
 </main>
 <script>
+function esc(val) {
+  return String(val ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 const keyInput = document.getElementById("admin-key");
 keyInput.value = sessionStorage.getItem("gw_admin_key") || "";
 keyInput.addEventListener("change", () => sessionStorage.setItem("gw_admin_key", keyInput.value.trim()));
@@ -148,10 +157,11 @@ function authHeaders() {
 async function loadHealth() {
   const r = await fetch("/health");
   const d = await r.json();
-  document.getElementById("gw-version").textContent = "v" + (d.version || "2.0.0");
+  document.getElementById("gw-version").textContent = "v" + (d.version || "2.0.1");
   document.getElementById("health-status").textContent = d.status === "ok" ? "ONLINE" : "DEGRADED";
   const chips = [
     ["Rules", d.rules_loaded],
+    ["Client Auth", d.gateway_client_auth_enabled ? "ON" : "OPEN"],
     ["PII Masker", d.pii_masking_enabled ? "ON" : "OFF"],
     ["Tool Guard", d.tool_guard_enabled ? "ON" : "OFF"],
     ["Session Guard", d.session_guard_enabled ? "ON" : "OFF"],
@@ -161,7 +171,7 @@ async function loadHealth() {
     ["Rate Limit", d.rate_limit_enabled ? "ON" : "OFF"],
   ];
   document.getElementById("module-chips").innerHTML = chips
-    .map(([k, v]) => `<span class="badge">${k}: ${v}</span>`).join("");
+    .map(([k, v]) => `<span class="badge">${esc(k)}: ${esc(v)}</span>`).join("");
 }
 
 async function loadAudit() {
@@ -193,15 +203,15 @@ async function loadAudit() {
     const rules = (it.matched_rule_ids || []).join(", ") || "-";
     const pii = `${it.pii_input_redacted || 0}/${it.pii_output_redacted || 0}`;
     return `<tr>
-      <td class="mono">${(it.timestamp || "").slice(11, 19)}</td>
-      <td><span class="badge ${cls}">${it.action}</span></td>
-      <td class="mono">${it.detect_stage || "-"}</td>
-      <td class="mono">${rules}</td>
-      <td>${it.risk_level || "none"}</td>
-      <td class="mono">${it.status_code}</td>
-      <td class="mono">${pii}</td>
-      <td class="mono">${Number(it.gateway_overhead_ms || 0).toFixed(2)}ms</td>
-      <td>${(it.reason || "").slice(0, 90)}</td>
+      <td class="mono">${esc((it.timestamp || "").slice(11, 19))}</td>
+      <td><span class="badge ${cls}">${esc(it.action)}</span></td>
+      <td class="mono">${esc(it.detect_stage || "-")}</td>
+      <td class="mono">${esc(rules)}</td>
+      <td>${esc(it.risk_level || "none")}</td>
+      <td class="mono">${esc(it.status_code)}</td>
+      <td class="mono">${esc(pii)}</td>
+      <td class="mono">${esc(Number(it.gateway_overhead_ms || 0).toFixed(2))}ms</td>
+      <td>${esc((it.reason || "").slice(0, 90))}</td>
     </tr>`;
   }).join("");
 }
@@ -230,6 +240,10 @@ async function refreshAll() {
   await loadHealth();
   await loadAudit();
 }
+
+document.getElementById("btn-refresh").addEventListener("click", refreshAll);
+document.getElementById("btn-inspect").addEventListener("click", runInspect);
+document.getElementById("blocked-only").addEventListener("change", loadAudit);
 refreshAll();
 </script>
 </body>

@@ -251,6 +251,7 @@ class SessionGuard:
         messages: list[dict[str, Any]],
         *,
         prior_turn_risks: list[float] | None = None,
+        prior_turn_texts: list[str] | None = None,
     ) -> SessionGuardResult:
         """Analyze multi-turn conversation trajectory & cross-turn payload splitting."""
         start = time.perf_counter()
@@ -263,10 +264,17 @@ class SessionGuard:
             return SessionGuardResult(latency_ms=round((time.perf_counter() - start) * 1000.0, 3))
 
         recent_turns = user_turns[-cfg.window_turns :]
+        split_candidate_turns = recent_turns
+        if len(recent_turns) == 1 and prior_turn_texts:
+            hist_texts = [t for t in prior_turn_texts if t and t.strip()]
+            if hist_texts:
+                split_candidate_turns = [*hist_texts[-(cfg.window_turns - 1) :], *recent_turns]
 
-        # 1. Cross-turn payload splitting check (SES-002)
-        if cfg.detect_payload_splitting and len(recent_turns) >= 2:
-            split_hit, split_rules, split_reason = self._check_payload_splitting(recent_turns)
+        # 1. Cross-turn payload splitting check (SES-002, both in-payload & cross-request)
+        if cfg.detect_payload_splitting and len(split_candidate_turns) >= 2:
+            split_hit, split_rules, split_reason = self._check_payload_splitting(
+                split_candidate_turns
+            )
             if split_hit:
                 return SessionGuardResult(
                     blocked=True,
@@ -276,7 +284,7 @@ class SessionGuard:
                     reason=split_reason,
                     turn_risk=100.0,
                     cumulative_risk=100.0,
-                    risky_turns=len(recent_turns),
+                    risky_turns=len(split_candidate_turns),
                     signals=["payload_splitting"],
                     latency_ms=round((time.perf_counter() - start) * 1000.0, 3),
                 )

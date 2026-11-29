@@ -50,7 +50,8 @@ CREATE TABLE IF NOT EXISTS session_risks (
     turn_risk REAL NOT NULL DEFAULT 0.0,
     cumulative_risk REAL NOT NULL DEFAULT 0.0,
     blocked INTEGER NOT NULL DEFAULT 0,
-    matched_rule_ids TEXT NOT NULL DEFAULT '[]'
+    matched_rule_ids TEXT NOT NULL DEFAULT '[]',
+    turn_text TEXT NOT NULL DEFAULT ''
 )
 """
 
@@ -93,8 +94,10 @@ class AuditRecord:
 class AuditDatabase:
     """Async SQLite audit store backed by ``aiosqlite``."""
 
-    def __init__(self, db_path: str | Path = "data/audit.db") -> None:
+    def __init__(self, db_path: str | Path = "data/audit.db", *, max_rows: int = 50_000) -> None:
         self.db_path = str(db_path)
+        self.max_rows = int(max_rows)
+        self._writes_since_prune: int = 0
         self._conn: aiosqlite.Connection | None = None
         self._lock = asyncio.Lock()
 
@@ -114,6 +117,13 @@ class AuditDatabase:
                 await conn.execute("PRAGMA synchronous=NORMAL")
             await conn.execute(_CREATE_TABLE_SQL)
             await conn.execute(_CREATE_SESSION_RISKS_SQL)
+            # Seamless schema upgrade for pre-v2.0.1 session_risks tables
+            cursor = await conn.execute("PRAGMA table_info(session_risks)")
+            cols = {str(r[1]) for r in await cursor.fetchall()}
+            if "turn_text" not in cols:
+                await conn.execute(
+                    "ALTER TABLE session_risks ADD COLUMN turn_text TEXT NOT NULL DEFAULT ''"
+                )
             for idx_sql in _CREATE_INDEXES_SQL:
                 await conn.execute(idx_sql)
             await conn.commit()
@@ -170,7 +180,48 @@ class AuditDatabase:
                 ),
             )
             await conn.commit()
-            return int(cursor.lastrowid or 0)
+            row_id = int(cursor.lastrowid or 0)
+            self._writes_since_prune += 1
+            if self.max_rows > 0 and self._writes_since_prune >= 200:
+                self._writes_since_prune = 0
+                await self._prune_unlocked(conn, self.max_rows)
+            return row_id
+
+    @staticmethod
+    async def _prune_unlocked(conn: aiosqlite.Connection, max_rows: int) -> int:
+        if max_rows <= 0:
+            return 0
+        cur = await conn.execute(
+            """
+            DELETE FROM audit_logs
+            WHERE id <= COALESCE(
+                (SELECT id FROM audit_logs ORDER BY id DESC LIMIT 1 OFFSET ?),
+                0
+            )
+            """,
+            (max_rows,),
+        )
+        await conn.execute(
+            """
+            DELETE FROM session_risks
+            WHERE id <= COALESCE(
+                (SELECT id FROM session_risks ORDER BY id DESC LIMIT 1 OFFSET ?),
+                0
+            )
+            """,
+            (max_rows,),
+        )
+        await conn.commit()
+        return int(cur.rowcount or 0)
+
+    async def prune_to_max_rows(self, max_rows: int | None = None) -> int:
+        """Delete oldest rows beyond ``max_rows`` to bound SQLite disk growth."""
+        target = self.max_rows if max_rows is None else int(max_rows)
+        if target <= 0:
+            return 0
+        conn = await self._ensure_conn()
+        async with self._lock:
+            return await self._prune_unlocked(conn, target)
 
     async def safe_write_record(self, record: AuditRecord) -> None:
         """Fail-safe wrapper intended for FastAPI ``BackgroundTasks``."""
@@ -272,8 +323,9 @@ class AuditDatabase:
         cumulative_risk: float,
         blocked: bool,
         matched_rule_ids: list[str],
+        turn_text: str = "",
     ) -> int:
-        """Persist a single session risk turn for cross-request Crescendo tracking."""
+        """Persist a single session risk turn for cross-request Crescendo & split tracking."""
         ts_iso = datetime.now(UTC).isoformat()
         conn = await self._ensure_conn()
         async with self._lock:
@@ -281,8 +333,8 @@ class AuditDatabase:
                 """
                 INSERT INTO session_risks (
                     session_id, timestamp, request_id, turn_risk,
-                    cumulative_risk, blocked, matched_rule_ids
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    cumulative_risk, blocked, matched_rule_ids, turn_text
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     session_id,
@@ -292,6 +344,7 @@ class AuditDatabase:
                     round(float(cumulative_risk), 3),
                     1 if blocked else 0,
                     json.dumps(matched_rule_ids, ensure_ascii=False),
+                    str(turn_text or "")[:240],
                 ),
             )
             await conn.commit()
@@ -306,6 +359,7 @@ class AuditDatabase:
         cumulative_risk: float,
         blocked: bool,
         matched_rule_ids: list[str],
+        turn_text: str = "",
     ) -> None:
         try:
             await self.record_session_turn(
@@ -315,6 +369,7 @@ class AuditDatabase:
                 cumulative_risk=cumulative_risk,
                 blocked=blocked,
                 matched_rule_ids=matched_rule_ids,
+                turn_text=turn_text,
             )
         except Exception as exc:
             logger.warning("Failed to persist session risk turn for %s: %s", session_id, exc)
@@ -331,7 +386,7 @@ class AuditDatabase:
             cursor = await conn.execute(
                 """
                 SELECT session_id, timestamp, request_id, turn_risk,
-                       cumulative_risk, blocked, matched_rule_ids
+                       cumulative_risk, blocked, matched_rule_ids, turn_text
                 FROM session_risks
                 WHERE session_id = ?
                 ORDER BY id DESC

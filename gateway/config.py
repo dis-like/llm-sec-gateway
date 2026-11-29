@@ -56,6 +56,8 @@ class GatewaySettings(BaseSettings):
     trust_proxy_headers: bool = False
     enable_audit_log: bool = True
     audit_db_path: str = "data/audit.db"
+    audit_max_rows: int = 50_000
+    gateway_api_keys: str = ""
     admin_api_key: str = ""
 
 

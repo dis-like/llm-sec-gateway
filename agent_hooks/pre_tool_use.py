@@ -22,6 +22,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from guard_core.detector import deobfuscate_text
 from guard_core.rule_loader import RuleLoader
 from guard_core.tool_guard import ToolCallGuard
 
@@ -252,9 +253,10 @@ class PreToolUseEvaluator:
         reasons: list[str] = [tg_res.reason] if tg_res.reason else []
         blocked = tg_res.blocked
 
-        # 2. Run Coding-Agent-specific shell exfiltration / destructive rules
+        # 2. Run Coding-Agent-specific shell exfiltration / destructive rules across decoded views
+        decoded_views = [cand.text for cand in deobfuscate_text(args_json)]
         for pattern, rid, risk, desc in _CODING_AGENT_PATTERNS:
-            if pattern.search(args_json):
+            if any(pattern.search(view) for view in decoded_views):
                 blocked = True
                 if rid not in rule_ids:
                     rule_ids.append(rid)

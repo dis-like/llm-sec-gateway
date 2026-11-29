@@ -40,6 +40,8 @@ services:
       ENABLE_AUDIT_LOG: "${ENABLE_AUDIT_LOG:-true}"
       TRUST_PROXY_HEADERS: "${TRUST_PROXY_HEADERS:-false}"
       MAX_REQUEST_BODY_BYTES: "${MAX_REQUEST_BODY_BYTES:-2097152}"
+      AUDIT_MAX_ROWS: "${AUDIT_MAX_ROWS:-50000}"
+      GATEWAY_API_KEYS: "${GATEWAY_API_KEYS:-}"
       ADMIN_API_KEY: "${ADMIN_API_KEY:-}"
     volumes:
       # Mount config read-only so editing ./config/rules.yaml triggers live mtime hot-reload

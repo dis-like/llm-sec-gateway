@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import secrets
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -41,6 +42,7 @@ from guard_core.session_guard import (
     RagSanitizeResult,
     SessionGuard,
     SessionGuardResult,
+    extract_user_turns,
 )
 from guard_core.tool_guard import (
     SSEStreamToolGuardSession,
@@ -215,17 +217,20 @@ def _build_upstream_headers(
     return headers
 
 
-class _PayloadTooLargeError(Exception):
+class PayloadTooLargeError(Exception):
     """Raised when incoming HTTP request body exceeds ``max_request_body_bytes``."""
 
 
-async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
+_PayloadTooLargeError = PayloadTooLargeError
+
+
+async def read_bounded_body(request: Request, max_bytes: int) -> bytes:
     """Stream request body in chunks and abort early if size exceeds ``max_bytes``."""
     content_length = request.headers.get("content-length")
     if content_length:
         try:
             if int(content_length) > max_bytes:
-                raise _PayloadTooLargeError
+                raise PayloadTooLargeError
         except ValueError:
             pass
 
@@ -234,9 +239,45 @@ async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
     async for chunk in request.stream():
         total += len(chunk)
         if total > max_bytes:
-            raise _PayloadTooLargeError
+            raise PayloadTooLargeError
         chunks.append(chunk)
     return b"".join(chunks)
+
+
+_read_bounded_body = read_bounded_body
+
+
+def check_gateway_client_auth(
+    request: Request,
+    cfg: GatewaySettings,
+    request_id: str | None = None,
+) -> JSONResponse | None:
+    """Enforce constant-time inbound client API key check when ``GATEWAY_API_KEYS`` is set."""
+    configured = [k.strip() for k in cfg.gateway_api_keys.split(",") if k.strip()]
+    if not configured:
+        return None
+
+    supplied = (request.headers.get("x-api-key") or "").strip()
+    if not supplied:
+        auth_header = (request.headers.get("authorization") or "").strip()
+        if auth_header.lower().startswith("bearer "):
+            supplied = auth_header[7:].strip()
+
+    matched = False
+    for expected in configured:
+        if supplied and secrets.compare_digest(supplied, expected):
+            matched = True
+
+    if not matched:
+        return _openai_error(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            message="Unauthorized: valid gateway client API key required.",
+            error_type="authentication_error",
+            code="invalid_api_key",
+            request_id=request_id,
+            extra_headers={"X-Gateway-Action": "unauthorized"},
+        )
+    return None
 
 
 def _validate_chat_payload(raw_body: bytes) -> tuple[dict[str, Any] | None, str | None]:
@@ -365,6 +406,9 @@ async def list_models_proxy(request: Request) -> Response:
     """Pass-through OpenAI ``GET /v1/models`` so third-party UIs/SDKs can probe models."""
     request_id = request.headers.get("x-request-id") or f"gw-{uuid.uuid4().hex[:12]}"
     cfg: GatewaySettings = request.app.state.settings
+    auth_err = check_gateway_client_auth(request, cfg, request_id=request_id)
+    if auth_err is not None:
+        return auth_err
     client: httpx.AsyncClient = request.app.state.http_client
 
     upstream_url = _build_upstream_url(cfg.upstream_base_url, "/models")
@@ -415,6 +459,10 @@ async def chat_completions_proxy(
     cfg: GatewaySettings = request.app.state.settings
     audit_db: AuditDatabase | None = getattr(request.app.state, "audit_db", None)
     metrics: MetricsRegistry | None = getattr(request.app.state, "metrics", None)
+
+    auth_err = check_gateway_client_auth(request, cfg, request_id=request_id)
+    if auth_err is not None:
+        return auth_err
 
     client_id = extract_client_id(
         authorization=request.headers.get("authorization"),
@@ -622,21 +670,29 @@ async def chat_completions_proxy(
 
     # Phase 9 (Multi-turn SessionGuard): Crescendo risk accumulation & payload splitting detection
     session_guard: SessionGuard | None = getattr(request.app.state, "session_guard", None)
+    pii_masker: StreamingPIIMasker | None = getattr(request.app.state, "pii_masker", None)
     session_result: SessionGuardResult | None = None
     session_id = (request.headers.get("x-session-id") or "").strip()
     if session_guard is not None:
         prior_turn_risks: list[float] | None = None
+        prior_turn_texts: list[str] | None = None
         if session_id and audit_db is not None:
             history = await audit_db.get_session_history(session_id, limit=5)
             prior_turn_risks = [float(item["turn_risk"]) for item in history]
+            prior_turn_texts = [str(item.get("turn_text") or "") for item in history]
 
         session_result = session_guard.inspect_messages(
             working_payload.get("messages", []),
             prior_turn_risks=prior_turn_risks,
+            prior_turn_texts=prior_turn_texts,
         )
         request.state.session_guard_result = session_result
 
         if session_id and audit_db is not None:
+            raw_turns = extract_user_turns(working_payload.get("messages", []))
+            latest_snippet = (raw_turns[-1] if raw_turns else "")[:240]
+            if latest_snippet and pii_masker is not None:
+                latest_snippet = pii_masker.mask_text(latest_snippet, use_presidio=False).text
             background_tasks.add_task(
                 audit_db.safe_record_session_turn,
                 session_id=session_id,
@@ -645,6 +701,7 @@ async def chat_completions_proxy(
                 cumulative_risk=session_result.cumulative_risk,
                 blocked=session_result.blocked,
                 matched_rule_ids=list(session_result.matched_rule_ids),
+                turn_text=latest_snippet,
             )
 
         if session_result.blocked:
@@ -711,7 +768,6 @@ async def chat_completions_proxy(
             )
 
     # Phase 4 (Ingress): Redact PII in outgoing payload before sending to upstream LLM
-    pii_masker: StreamingPIIMasker | None = getattr(request.app.state, "pii_masker", None)
     input_pii: PIIMaskResult | None = None
     forward_payload = working_payload
     if pii_masker is not None:

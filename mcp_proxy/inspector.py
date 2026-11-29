@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import copy
 import json
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -79,12 +80,15 @@ class MCPSecurityProxyEngine:
         auto_pin_new: bool = True,
         sanitize_tool_outputs: bool = True,
         mask_output_pii: bool = True,
+        max_events: int = 1000,
+        max_pending_requests: int = 2048,
     ) -> None:
         self.server_id = server_id
         self.pin_store = pin_store
         self.auto_pin_new = auto_pin_new
         self.sanitize_tool_outputs = sanitize_tool_outputs
         self.mask_output_pii = mask_output_pii
+        self.max_pending_requests = max(16, int(max_pending_requests))
 
         self._rule_loader = rule_loader
         self.tool_guard = tool_guard or ToolCallGuard(rule_loader=rule_loader)
@@ -100,7 +104,7 @@ class MCPSecurityProxyEngine:
             self.rag_sanitizer = None
 
         self._pending_requests: dict[str, tuple[str, str]] = {}
-        self.events: list[MCPSecurityEvent] = []
+        self.events: deque[MCPSecurityEvent] = deque(maxlen=max(10, int(max_events)))
 
     def _record_event(
         self,
@@ -148,6 +152,12 @@ class MCPSecurityProxyEngine:
         tool_name = str(params.get("name") or "") if method == "tools/call" else ""
         key = self._req_key(msg_id)
         if key is not None and method:
+            if (
+                key not in self._pending_requests
+                and len(self._pending_requests) >= self.max_pending_requests
+            ):
+                oldest_key = next(iter(self._pending_requests))
+                del self._pending_requests[oldest_key]
             self._pending_requests[key] = (method, tool_name)
 
         if method != "tools/call":
