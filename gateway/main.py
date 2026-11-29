@@ -19,6 +19,7 @@ from guard_core.detector import EmbeddingBackend, PromptInjectionDetector
 from guard_core.pii_masker import PresidioBackend, StreamingPIIMasker
 from guard_core.rate_limiter import RateLimiter
 from guard_core.rule_loader import RuleLoader
+from guard_core.session_guard import RagIndirectSanitizer, SessionGuard
 from guard_core.tool_guard import ToolCallGuard
 
 
@@ -68,6 +69,8 @@ def create_app(
     rate_limiter: RateLimiter | None = None,
     audit_db: AuditDatabase | None = None,
     tool_guard: ToolCallGuard | None = None,
+    session_guard: SessionGuard | None = None,
+    rag_sanitizer: RagIndirectSanitizer | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI gateway application.
 
@@ -122,6 +125,24 @@ def create_app(
             )
         else:
             app.state.tool_guard = None
+
+        if session_guard is not None:
+            app.state.session_guard = session_guard
+        elif cfg.enable_session_guard:
+            app.state.session_guard = SessionGuard(
+                rule_loader=loader,
+                detector=app.state.detector,
+            )
+        else:
+            app.state.session_guard = None
+
+        if rag_sanitizer is not None:
+            app.state.rag_sanitizer = rag_sanitizer
+        else:
+            app.state.rag_sanitizer = RagIndirectSanitizer(
+                rule_loader=loader,
+                detector=app.state.detector,
+            )
 
         if rate_limiter is not None:
             app.state.rate_limiter = rate_limiter
@@ -200,9 +221,15 @@ def create_app(
         active_detector: PromptInjectionDetector | None = getattr(app.state, "detector", None)
         active_masker: StreamingPIIMasker | None = getattr(app.state, "pii_masker", None)
         active_tool_guard: ToolCallGuard | None = getattr(app.state, "tool_guard", None)
+        active_session_guard: SessionGuard | None = getattr(app.state, "session_guard", None)
         active_limiter: RateLimiter | None = getattr(app.state, "rate_limiter", None)
         active_audit: AuditDatabase | None = getattr(app.state, "audit_db", None)
         ruleset = loader.ruleset if loader is not None else None
+        effective_rag_mode = (
+            cfg.rag_indirect_mode
+            if "rag_indirect_mode" in cfg.model_fields_set or ruleset is None
+            else ruleset.rag_guard.mode
+        )
         return {
             "status": "ok",
             "version": app.version,
@@ -215,6 +242,8 @@ def create_app(
             ),
             "pii_masking_enabled": active_masker is not None,
             "tool_guard_enabled": active_tool_guard is not None,
+            "session_guard_enabled": active_session_guard is not None,
+            "rag_indirect_mode": effective_rag_mode,
             "presidio_enabled": (
                 active_masker.presidio_enabled if active_masker is not None else False
             ),

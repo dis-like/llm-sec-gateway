@@ -273,3 +273,24 @@ tool_policy:
   allowed_domains: []
   intent_alignment_enabled: true
   intent_similarity_threshold: 0.25
+
+# -----------------------------------------------------------------------------
+# 多轮渐进式越狱（Crescendo）与跨轮拼接检测配置（Phase 9 / v2.0-M2）
+# -----------------------------------------------------------------------------
+session_guard:
+  enabled: true
+  window_turns: 5
+  decay_factor: 0.85
+  warn_score_threshold: 35.0
+  block_score_threshold: 65.0
+  detect_payload_splitting: true
+
+# -----------------------------------------------------------------------------
+# RAG / Tool 间接提示词注入精准净化与 Spotlighting 边界隔离配置（Phase 9）
+# mode: "block"（默认拦截 403）或 "sanitize"（剥离恶意指令并保留正常内容放行）
+# -----------------------------------------------------------------------------
+rag_guard:
+  enabled: true
+  mode: "block"
+  enable_spotlighting: false
+  stripped_placeholder: "[INJECTION_STRIPPED]"

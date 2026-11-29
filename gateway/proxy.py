@@ -34,6 +34,13 @@ from guard_core.rate_limiter import (
     calculate_payload_input_chars,
     extract_client_id,
 )
+from guard_core.rule_loader import RuleLoader
+from guard_core.session_guard import (
+    RagIndirectSanitizer,
+    RagSanitizeResult,
+    SessionGuard,
+    SessionGuardResult,
+)
 from guard_core.tool_guard import (
     SSEStreamToolGuardSession,
     ToolCallGuard,
@@ -125,6 +132,59 @@ def _tool_guard_headers(tool_result: ToolGuardResult | None) -> dict[str, str]:
     if tool_result.matched_rule_ids:
         headers["X-Gateway-Tool-Rules"] = ",".join(tool_result.matched_rule_ids)
     return headers
+
+
+def _session_guard_headers(session_res: SessionGuardResult | None) -> dict[str, str]:
+    if session_res is None:
+        return {}
+    headers: dict[str, str] = {}
+    if session_res.cumulative_risk > 0.0:
+        headers["X-Gateway-Session-Risk"] = f"{session_res.cumulative_risk:.1f}"
+    if session_res.action in ("log", "block"):
+        headers["X-Gateway-Session-Action"] = session_res.action
+    if session_res.matched_rule_ids:
+        headers["X-Gateway-Session-Rules"] = ",".join(session_res.matched_rule_ids)
+    return headers
+
+
+def _rag_headers(rag_res: RagSanitizeResult | None) -> dict[str, str]:
+    if rag_res is None:
+        return {}
+    headers: dict[str, str] = {}
+    if rag_res.sanitized_count > 0:
+        headers["X-Gateway-RAG-Sanitized"] = str(rag_res.sanitized_count)
+    if rag_res.spotlighted:
+        headers["X-Gateway-RAG-Spotlight"] = "true"
+    if rag_res.matched_rule_ids:
+        headers["X-Gateway-RAG-Rules"] = ",".join(rag_res.matched_rule_ids)
+    return headers
+
+
+def _resolve_rag_options(
+    request: Request,
+    cfg: GatewaySettings,
+    loader: RuleLoader | None,
+) -> tuple[str, bool]:
+    ruleset = loader.ruleset if loader is not None else None
+    header_mode = (request.headers.get("x-gateway-rag-mode") or "").strip().lower()
+    if header_mode in ("block", "sanitize"):
+        rag_mode = header_mode
+    elif "rag_indirect_mode" in cfg.model_fields_set or ruleset is None:
+        rag_mode = cfg.rag_indirect_mode.strip().lower()
+    else:
+        rag_mode = ruleset.rag_guard.mode.strip().lower()
+
+    header_spot = (request.headers.get("x-gateway-rag-spotlight") or "").strip().lower()
+    if header_spot in ("1", "true", "yes", "on"):
+        spotlight = True
+    elif header_spot in ("0", "false", "no", "off"):
+        spotlight = False
+    elif "enable_rag_spotlighting" in cfg.model_fields_set or ruleset is None:
+        spotlight = bool(cfg.enable_rag_spotlighting)
+    else:
+        spotlight = bool(ruleset.rag_guard.enable_spotlighting)
+
+    return rag_mode, spotlight
 
 
 def _build_upstream_url(base_url: str, endpoint: str = "/chat/completions") -> str:
@@ -451,11 +511,31 @@ async def chat_completions_proxy(
                 background=background_tasks,
             )
 
+    # Phase 9 (RAG Indirect Sanitization / Spotlighting): strip tool injections in "sanitize" mode
+    rule_loader: RuleLoader | None = getattr(request.app.state, "rule_loader", None)
+    rag_sanitizer: RagIndirectSanitizer | None = getattr(request.app.state, "rag_sanitizer", None)
+    rag_mode, rag_spotlight = _resolve_rag_options(request, cfg, rule_loader)
+    working_payload = payload
+    rag_result: RagSanitizeResult | None = None
+    if rag_sanitizer is not None and rag_mode == "sanitize":
+        working_payload, rag_result = rag_sanitizer.sanitize_payload(
+            working_payload,
+            apply_spotlighting=rag_spotlight,
+        )
+        request.state.rag_sanitize_result = rag_result
+        if rag_result.sanitized_count > 0:
+            logger.warning(
+                "Sanitized %d indirect injection segment(s) in tool messages on request %s (rules=%s)",
+                rag_result.sanitized_count,
+                request_id,
+                rag_result.matched_rule_ids,
+            )
+
     # Phase 3: Three-stage prompt injection detection before forwarding upstream
     detector: PromptInjectionDetector | None = getattr(request.app.state, "detector", None)
     detection: DetectionResult | None = None
     if detector is not None:
-        detection = await detector.ainspect_payload(payload)
+        detection = await detector.ainspect_payload(working_payload)
         request.state.detection_result = detection
 
         if detection.blocked:
@@ -519,12 +599,103 @@ async def chat_completions_proxy(
                 detection.stage,
             )
 
+    # Phase 9 (Multi-turn SessionGuard): Crescendo risk accumulation & payload splitting detection
+    session_guard: SessionGuard | None = getattr(request.app.state, "session_guard", None)
+    session_result: SessionGuardResult | None = None
+    session_id = (request.headers.get("x-session-id") or "").strip()
+    if session_guard is not None:
+        prior_turn_risks: list[float] | None = None
+        if session_id and audit_db is not None:
+            history = await audit_db.get_session_history(session_id, limit=5)
+            prior_turn_risks = [float(item["turn_risk"]) for item in history]
+
+        session_result = session_guard.inspect_messages(
+            working_payload.get("messages", []),
+            prior_turn_risks=prior_turn_risks,
+        )
+        request.state.session_guard_result = session_result
+
+        if session_id and audit_db is not None:
+            background_tasks.add_task(
+                audit_db.safe_record_session_turn,
+                session_id=session_id,
+                request_id=request_id,
+                turn_risk=session_result.turn_risk,
+                cumulative_risk=session_result.cumulative_risk,
+                blocked=session_result.blocked,
+                matched_rule_ids=list(session_result.matched_rule_ids),
+            )
+
+        if session_result.blocked:
+            overhead_ms = (time.perf_counter() - gateway_start) * 1000.0
+            logger.warning(
+                "Blocked multi-turn request %s: rules=%s risk=%s cumulative=%.1f",
+                request_id,
+                session_result.matched_rule_ids,
+                session_result.risk_level,
+                session_result.cumulative_risk,
+            )
+            _schedule_audit(
+                background_tasks,
+                audit_db,
+                AuditRecord(
+                    timestamp=datetime.now(UTC),
+                    request_id=request_id,
+                    client_id=client_id,
+                    model=model_name,
+                    action="block",
+                    blocked=True,
+                    matched_rule_ids=list(session_result.matched_rule_ids),
+                    risk_level=session_result.risk_level,
+                    detect_stage="session_guard",
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    is_stream=is_stream,
+                    gateway_overhead_ms=overhead_ms,
+                    estimated_tokens=est_tokens,
+                    reason=session_result.reason,
+                ),
+            )
+            return _openai_error(
+                status_code=status.HTTP_403_FORBIDDEN,
+                message=f"Request blocked by LLM Security Gateway: {session_result.reason}",
+                error_type="security_policy_violation",
+                code="session_risk_blocked",
+                request_id=request_id,
+                details={
+                    "rule_ids": session_result.matched_rule_ids,
+                    "risk_level": session_result.risk_level,
+                    "stage": "session_guard",
+                    "cumulative_risk": session_result.cumulative_risk,
+                    "risky_turns": session_result.risky_turns,
+                    "signals": session_result.signals,
+                },
+                extra_headers={
+                    "X-Gateway-Action": "block",
+                    "X-Gateway-Rules": ",".join(session_result.matched_rule_ids),
+                    "X-Gateway-Risk": session_result.risk_level,
+                    "X-Gateway-Detect-Stage": "session_guard",
+                    **_session_guard_headers(session_result),
+                    **rate_limit_headers,
+                },
+                background=background_tasks,
+            )
+
+        if session_result.action == "log":
+            logger.warning(
+                "Elevated multi-turn session risk on request %s (allowed): rules=%s cumulative=%.1f",
+                request_id,
+                session_result.matched_rule_ids,
+                session_result.cumulative_risk,
+            )
+
     # Phase 4 (Ingress): Redact PII in outgoing payload before sending to upstream LLM
     pii_masker: StreamingPIIMasker | None = getattr(request.app.state, "pii_masker", None)
     input_pii: PIIMaskResult | None = None
-    forward_payload = payload
+    forward_payload = working_payload
     if pii_masker is not None:
-        forward_payload, input_pii = pii_masker.mask_chat_payload(payload, use_presidio=False)
+        forward_payload, input_pii = pii_masker.mask_chat_payload(
+            working_payload, use_presidio=False
+        )
         request.state.pii_input_result = input_pii
         if input_pii.redacted_count > 0:
             logger.info(
@@ -538,7 +709,7 @@ async def chat_completions_proxy(
     tool_guard: ToolCallGuard | None = getattr(request.app.state, "tool_guard", None)
     user_intent = extract_user_intent(payload.get("messages", []))
 
-    cfg: GatewaySettings = request.app.state.settings
+    cfg = request.app.state.settings
     client: httpx.AsyncClient = request.app.state.http_client
 
     upstream_url = _build_upstream_url(cfg.upstream_base_url, "/chat/completions")
@@ -548,7 +719,12 @@ async def chat_completions_proxy(
         is_stream=is_stream,
         request_id=request_id,
     )
-    security_headers = {**_detection_headers(detection), **rate_limit_headers}
+    security_headers = {
+        **_detection_headers(detection),
+        **_session_guard_headers(session_result),
+        **_rag_headers(rag_result),
+        **rate_limit_headers,
+    }
 
     if is_stream:
         return await _forward_streaming(

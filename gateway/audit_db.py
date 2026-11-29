@@ -41,10 +41,24 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 )
 """
 
+_CREATE_SESSION_RISKS_SQL = """
+CREATE TABLE IF NOT EXISTS session_risks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    timestamp TEXT NOT NULL,
+    request_id TEXT NOT NULL DEFAULT '',
+    turn_risk REAL NOT NULL DEFAULT 0.0,
+    cumulative_risk REAL NOT NULL DEFAULT 0.0,
+    blocked INTEGER NOT NULL DEFAULT 0,
+    matched_rule_ids TEXT NOT NULL DEFAULT '[]'
+)
+"""
+
 _CREATE_INDEXES_SQL = (
     "CREATE INDEX IF NOT EXISTS idx_audit_logs_timestamp ON audit_logs (timestamp DESC)",
     "CREATE INDEX IF NOT EXISTS idx_audit_logs_client_id ON audit_logs (client_id)",
     "CREATE INDEX IF NOT EXISTS idx_audit_logs_blocked ON audit_logs (blocked)",
+    "CREATE INDEX IF NOT EXISTS idx_session_risks_sid ON session_risks (session_id, id DESC)",
 )
 
 
@@ -99,6 +113,7 @@ class AuditDatabase:
                 await conn.execute("PRAGMA journal_mode=WAL")
                 await conn.execute("PRAGMA synchronous=NORMAL")
             await conn.execute(_CREATE_TABLE_SQL)
+            await conn.execute(_CREATE_SESSION_RISKS_SQL)
             for idx_sql in _CREATE_INDEXES_SQL:
                 await conn.execute(idx_sql)
             await conn.commit()
@@ -247,3 +262,90 @@ class AuditDatabase:
             "avg_gateway_overhead_ms": round(float(row["avg_gateway_overhead_ms"]), 3),
             "total_estimated_tokens": int(row["total_estimated_tokens"]),
         }
+
+    async def record_session_turn(
+        self,
+        *,
+        session_id: str,
+        request_id: str,
+        turn_risk: float,
+        cumulative_risk: float,
+        blocked: bool,
+        matched_rule_ids: list[str],
+    ) -> int:
+        """Persist a single session risk turn for cross-request Crescendo tracking."""
+        ts_iso = datetime.now(UTC).isoformat()
+        conn = await self._ensure_conn()
+        async with self._lock:
+            cursor = await conn.execute(
+                """
+                INSERT INTO session_risks (
+                    session_id, timestamp, request_id, turn_risk,
+                    cumulative_risk, blocked, matched_rule_ids
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session_id,
+                    ts_iso,
+                    request_id,
+                    round(float(turn_risk), 3),
+                    round(float(cumulative_risk), 3),
+                    1 if blocked else 0,
+                    json.dumps(matched_rule_ids, ensure_ascii=False),
+                ),
+            )
+            await conn.commit()
+            return int(cursor.lastrowid or 0)
+
+    async def safe_record_session_turn(
+        self,
+        *,
+        session_id: str,
+        request_id: str,
+        turn_risk: float,
+        cumulative_risk: float,
+        blocked: bool,
+        matched_rule_ids: list[str],
+    ) -> None:
+        try:
+            await self.record_session_turn(
+                session_id=session_id,
+                request_id=request_id,
+                turn_risk=turn_risk,
+                cumulative_risk=cumulative_risk,
+                blocked=blocked,
+                matched_rule_ids=matched_rule_ids,
+            )
+        except Exception as exc:
+            logger.warning("Failed to persist session risk turn for %s: %s", session_id, exc)
+
+    async def get_session_history(
+        self,
+        session_id: str,
+        limit: int = 5,
+    ) -> list[dict[str, Any]]:
+        """Return recent risk turns for ``session_id`` ordered oldest-to-newest."""
+        safe_limit = max(1, min(int(limit), 50))
+        conn = await self._ensure_conn()
+        async with self._lock:
+            cursor = await conn.execute(
+                """
+                SELECT session_id, timestamp, request_id, turn_risk,
+                       cumulative_risk, blocked, matched_rule_ids
+                FROM session_risks
+                WHERE session_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (session_id, safe_limit),
+            )
+            rows = await cursor.fetchall()
+
+        items = [dict(r) for r in reversed(rows)]
+        for item in items:
+            item["blocked"] = bool(item["blocked"])
+            try:
+                item["matched_rule_ids"] = json.loads(item["matched_rule_ids"])
+            except (TypeError, json.JSONDecodeError):
+                item["matched_rule_ids"] = []
+        return items

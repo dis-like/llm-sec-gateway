@@ -129,6 +129,29 @@ class ToolPolicyConfig(BaseModel):
         return self._allowed_domains_set
 
 
+class SessionGuardConfig(BaseModel):
+    """Multi-turn Crescendo & cross-turn payload splitting policy (Phase 9)."""
+
+    enabled: bool = True
+    window_turns: int = Field(default=5, ge=2, le=20)
+    decay_factor: float = Field(default=0.85, ge=0.1, le=1.0)
+    warn_score_threshold: float = Field(default=35.0, ge=1.0, le=200.0)
+    block_score_threshold: float = Field(default=65.0, ge=10.0, le=300.0)
+    detect_payload_splitting: bool = True
+
+
+RagIndirectMode = Literal["block", "sanitize"]
+
+
+class RagGuardConfig(BaseModel):
+    """RAG / tool indirect prompt injection sanitization & spotlighting config (Phase 9)."""
+
+    enabled: bool = True
+    mode: RagIndirectMode = "block"
+    enable_spotlighting: bool = False
+    stripped_placeholder: str = "[INJECTION_STRIPPED]"
+
+
 class SecurityRule(BaseModel):
     id: str = Field(..., min_length=2)
     name: str
@@ -183,6 +206,8 @@ class RuleSet(BaseModel):
     defaults: RuleDefaults = Field(default_factory=RuleDefaults)
     rate_limit: RateLimitConfig = Field(default_factory=RateLimitConfig)
     tool_policy: ToolPolicyConfig = Field(default_factory=ToolPolicyConfig)
+    session_guard: SessionGuardConfig = Field(default_factory=SessionGuardConfig)
+    rag_guard: RagGuardConfig = Field(default_factory=RagGuardConfig)
     rules: list[SecurityRule] = Field(default_factory=list)
     pii_rules: list[SecurityRule] = Field(default_factory=list)
     semantic_rules: list[SemanticRule] = Field(default_factory=list)
