@@ -27,11 +27,20 @@ from guard_core.rate_limiter import (
     fingerprint_api_key,
 )
 from guard_core.rule_loader import (
+    RagGuardConfig,
     RuleLoader,
     RuleSet,
     SecurityRule,
     SemanticRule,
+    SessionGuardConfig,
     ToolPolicyConfig,
+)
+from guard_core.session_guard import (
+    RagIndirectSanitizer,
+    RagSanitizeResult,
+    SessionGuard,
+    SessionGuardResult,
+    extract_user_turns,
 )
 from guard_core.tool_guard import (
     SSEStreamToolGuardSession,
@@ -50,6 +59,9 @@ __all__ = [
     "PresidioBackend",
     "PresidioUnavailableError",
     "PromptInjectionDetector",
+    "RagGuardConfig",
+    "RagIndirectSanitizer",
+    "RagSanitizeResult",
     "RateLimitResult",
     "RateLimiter",
     "RuleLoader",
@@ -59,6 +71,9 @@ __all__ = [
     "SecurityRule",
     "SemanticRule",
     "SentenceTransformerBackend",
+    "SessionGuard",
+    "SessionGuardConfig",
+    "SessionGuardResult",
     "StreamingPIIMasker",
     "TextStreamPIISession",
     "ToolCallGuard",
@@ -70,6 +85,7 @@ __all__ = [
     "extract_client_id",
     "extract_inspectable_texts",
     "extract_user_intent",
+    "extract_user_turns",
     "fingerprint_api_key",
     "is_valid_cn_id",
 ]

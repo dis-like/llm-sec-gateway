@@ -27,6 +27,9 @@ class GatewaySettings(BaseSettings):
 
     enable_pii_masking: bool = True
     enable_tool_guard: bool = True
+    enable_session_guard: bool = True
+    rag_indirect_mode: str = "block"
+    enable_rag_spotlighting: bool = False
     enable_presidio: bool = False
     pii_stream_window_chunks: int = 4
     pii_presidio_entities: str = "PERSON,ORGANIZATION"
