@@ -13,8 +13,9 @@ from typing import Any
 
 import httpx
 from fastapi import FastAPI, Request, Response, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
+from gateway.proxy import PayloadTooLargeError, read_bounded_body
 from guard_core.rule_loader import RuleLoader
 from mcp_proxy.inspector import MCPSecurityProxyEngine
 from mcp_proxy.pin_store import ToolPinStore
@@ -96,6 +97,58 @@ async def proxy_jsonrpc_streams(
     await asyncio.gather(_c2s(), _s2c())
 
 
+class _ThreadedStdoutWriter:
+    """Cross-platform StreamWriter-compatible stdout wrapper (safe on Windows pipes)."""
+
+    def write(self, data: bytes) -> None:
+        sys.stdout.buffer.write(data)
+
+    async def drain(self) -> None:
+        await asyncio.to_thread(sys.stdout.buffer.flush)
+
+    def write_eof(self) -> None:
+        pass
+
+    def close(self) -> None:
+        try:
+            sys.stdout.buffer.flush()
+        except OSError:
+            pass
+
+
+async def _open_client_stdio(
+    loop: asyncio.AbstractEventLoop,
+) -> tuple[asyncio.StreamReader, Any, asyncio.Task[None] | None]:
+    """Open client stdin/stdout streams with automatic Windows thread-reader fallback."""
+    client_reader = asyncio.StreamReader()
+    if sys.platform != "win32":
+        try:
+            protocol = asyncio.StreamReaderProtocol(client_reader)
+            await loop.connect_read_pipe(lambda: protocol, sys.stdin)
+            transport, write_proto = await loop.connect_write_pipe(
+                asyncio.streams.FlowControlMixin, sys.stdout
+            )
+            client_writer = asyncio.StreamWriter(transport, write_proto, client_reader, loop)
+            return client_reader, client_writer, None
+        except (NotImplementedError, OSError):
+            pass
+
+    async def _pump_stdin() -> None:
+        try:
+            while True:
+                line = await asyncio.to_thread(sys.stdin.buffer.readline)
+                if not line:
+                    break
+                client_reader.feed_data(line)
+        except OSError:
+            pass
+        finally:
+            client_reader.feed_eof()
+
+    pump_task = asyncio.create_task(_pump_stdin(), name="mcp-stdio-stdin-pump")
+    return client_reader, _ThreadedStdoutWriter(), pump_task
+
+
 async def run_stdio_proxy(
     command: list[str],
     *,
@@ -111,14 +164,7 @@ async def run_stdio_proxy(
     assert proc.stdin is not None and proc.stdout is not None
 
     loop = asyncio.get_running_loop()
-    client_reader = asyncio.StreamReader()
-    protocol = asyncio.StreamReaderProtocol(client_reader)
-    await loop.connect_read_pipe(lambda: protocol, sys.stdin)
-
-    transport, write_proto = await loop.connect_write_pipe(
-        asyncio.streams.FlowControlMixin, sys.stdout
-    )
-    client_writer = asyncio.StreamWriter(transport, write_proto, client_reader, loop)
+    client_reader, client_writer, pump_task = await _open_client_stdio(loop)
 
     try:
         await proxy_jsonrpc_streams(
@@ -129,6 +175,8 @@ async def run_stdio_proxy(
             engine=engine,
         )
     finally:
+        if pump_task is not None:
+            pump_task.cancel()
         if proc.returncode is None:
             proc.terminate()
             try:
@@ -140,11 +188,35 @@ async def run_stdio_proxy(
     return int(proc.returncode or 0)
 
 
+async def _inspect_mcp_sse_stream(
+    upstream_resp: httpx.Response,
+    engine: MCPSecurityProxyEngine,
+) -> AsyncIterator[bytes]:
+    """Inspect JSON-RPC frames inside Streamable HTTP ``text/event-stream`` responses."""
+    try:
+        async for line in upstream_resp.aiter_lines():
+            if line.startswith("data:"):
+                raw_data = line[5:].strip()
+                if raw_data and raw_data != "[DONE]":
+                    try:
+                        parsed = json.loads(raw_data)
+                        if isinstance(parsed, dict):
+                            safe_obj = engine.inspect_server_message(parsed)
+                            yield f"data: {json.dumps(safe_obj, ensure_ascii=False)}\n".encode()
+                            continue
+                    except json.JSONDecodeError:
+                        pass
+            yield f"{line}\n".encode()
+    finally:
+        await upstream_resp.aclose()
+
+
 def create_mcp_http_app(
     *,
     upstream_url: str,
     engine: MCPSecurityProxyEngine,
     http_client: httpx.AsyncClient | None = None,
+    max_body_bytes: int = 2_097_152,
 ) -> FastAPI:
     """Create a FastAPI transparent security proxy for Streamable HTTP MCP servers."""
 
@@ -161,7 +233,7 @@ def create_mcp_http_app(
             if owns_client:
                 await client.aclose()
 
-    app = FastAPI(title="LLM Security Gateway MCP Proxy", version="1.0.0", lifespan=lifespan)
+    app = FastAPI(title="LLM Security Gateway MCP Proxy", version="2.0.1", lifespan=lifespan)
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
@@ -176,7 +248,22 @@ def create_mcp_http_app(
     @app.post("/mcp")
     async def proxy_mcp(request: Request) -> Response:
         try:
-            body = await request.json()
+            raw_body = await read_bounded_body(request, max_body_bytes)
+        except PayloadTooLargeError:
+            return JSONResponse(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                content={
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {
+                        "code": -32600,
+                        "message": f"Request body exceeds maximum allowed size ({max_body_bytes} bytes).",
+                    },
+                },
+            )
+
+        try:
+            body = json.loads(raw_body)
         except Exception:
             return JSONResponse(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -206,18 +293,16 @@ def create_mcp_http_app(
             )
 
         client: httpx.AsyncClient = request.app.state.http_client
-        forward_headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        accept_hdr = request.headers.get("accept") or "application/json, text/event-stream"
+        forward_headers = {"Content-Type": "application/json", "Accept": accept_hdr}
         for hdr in ("authorization", "mcp-session-id"):
             val = request.headers.get(hdr)
             if val:
                 forward_headers[hdr] = val
 
+        upstream_req = client.build_request("POST", upstream_url, json=fwd_msg, headers=forward_headers)
         try:
-            upstream_resp = await client.post(
-                upstream_url,
-                json=fwd_msg,
-                headers=forward_headers,
-            )
+            upstream_resp = await client.send(upstream_req, stream=True)
         except httpx.RequestError as exc:
             return JSONResponse(
                 status_code=status.HTTP_502_BAD_GATEWAY,
@@ -231,11 +316,24 @@ def create_mcp_http_app(
                 },
             )
 
+        content_type = (upstream_resp.headers.get("content-type") or "").lower()
+        if content_type.startswith("text/event-stream"):
+            return StreamingResponse(
+                _inspect_mcp_sse_stream(upstream_resp, engine),
+                status_code=upstream_resp.status_code,
+                media_type="text/event-stream",
+            )
+
         try:
-            resp_json = upstream_resp.json()
+            raw_resp_bytes = await upstream_resp.aread()
+        finally:
+            await upstream_resp.aclose()
+
+        try:
+            resp_json = json.loads(raw_resp_bytes)
         except ValueError:
             return Response(
-                content=upstream_resp.content,
+                content=raw_resp_bytes,
                 status_code=upstream_resp.status_code,
                 media_type=upstream_resp.headers.get("content-type", "application/json"),
             )

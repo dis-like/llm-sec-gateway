@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.metadata
+import json
 import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -16,6 +17,7 @@ from gateway.audit_db import AuditDatabase
 from gateway.config import GatewaySettings, settings
 from gateway.dashboard import DASHBOARD_HTML
 from gateway.metrics import MetricsRegistry
+from gateway.proxy import PayloadTooLargeError, read_bounded_body
 from gateway.proxy import router as proxy_router
 from guard_core.detector import (
     EmbeddingBackend,
@@ -35,10 +37,10 @@ def _resolve_package_version() -> str:
     try:
         return importlib.metadata.version("llm-sec-gateway")
     except importlib.metadata.PackageNotFoundError:
-        return "2.0.0"
+        return "2.0.1"
 
 
-GATEWAY_VERSION = "2.0.0"
+GATEWAY_VERSION = "2.0.1"
 
 
 def _check_admin_auth(request: Request, cfg: GatewaySettings) -> JSONResponse | None:
@@ -98,6 +100,21 @@ def create_app(
             min_check_interval_seconds=cfg.rules_reload_interval_seconds,
         )
         app.state.rule_loader = loader
+        owns_client = http_client is None
+        client = http_client or httpx.AsyncClient(
+            timeout=httpx.Timeout(
+                connect=10.0,
+                read=cfg.upstream_timeout_seconds,
+                write=30.0,
+                pool=10.0,
+            ),
+            limits=httpx.Limits(
+                max_connections=200,
+                max_keepalive_connections=50,
+            ),
+        )
+        app.state.http_client = client
+
         resolved_embedding_backend = embedding_backend
         if (
             resolved_embedding_backend is None
@@ -121,6 +138,7 @@ def create_app(
                     api_key=judge_key,
                     model=cfg.judge_model,
                     timeout_seconds=cfg.judge_timeout_seconds,
+                    http_client=client,
                 )
 
         app.state.detector = detector or PromptInjectionDetector(
@@ -206,24 +224,9 @@ def create_app(
             active_audit_db = audit_db
             await active_audit_db.init_db()
         elif cfg.enable_audit_log:
-            active_audit_db = AuditDatabase(cfg.audit_db_path)
+            active_audit_db = AuditDatabase(cfg.audit_db_path, max_rows=cfg.audit_max_rows)
             await active_audit_db.init_db()
         app.state.audit_db = active_audit_db
-
-        owns_client = http_client is None
-        client = http_client or httpx.AsyncClient(
-            timeout=httpx.Timeout(
-                connect=10.0,
-                read=cfg.upstream_timeout_seconds,
-                write=30.0,
-                pool=10.0,
-            ),
-            limits=httpx.Limits(
-                max_connections=200,
-                max_keepalive_connections=50,
-            ),
-        )
-        app.state.http_client = client
 
         stop_event = asyncio.Event()
         watcher_task: asyncio.Task[None] | None = None
@@ -294,6 +297,9 @@ def create_app(
             ),
             "rate_limit_enabled": active_limiter is not None,
             "audit_log_enabled": active_audit is not None,
+            "gateway_client_auth_enabled": bool(
+                [k.strip() for k in cfg.gateway_api_keys.split(",") if k.strip()]
+            ),
             "admin_auth_enabled": bool(cfg.admin_api_key.strip()),
             "rules_reload_count": loader.reload_count if loader is not None else 0,
         }
@@ -343,7 +349,19 @@ def create_app(
 
     @app.get("/dashboard", tags=["Observability"], response_class=HTMLResponse)
     async def security_dashboard() -> HTMLResponse:
-        return HTMLResponse(content=DASHBOARD_HTML)
+        return HTMLResponse(
+            content=DASHBOARD_HTML,
+            headers={
+                "Content-Security-Policy": (
+                    "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                    "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+                    "connect-src 'self'; object-src 'none'; base-uri 'none'; "
+                    "frame-ancestors 'none'"
+                ),
+                "X-Content-Type-Options": "nosniff",
+                "X-Frame-Options": "DENY",
+            },
+        )
 
     @app.post("/v1/guard/inspect", tags=["Security"], response_model=None)
     async def inspect_dry_run(request: Request) -> Response | dict[str, object]:
@@ -353,7 +371,22 @@ def create_app(
             return auth_err
 
         try:
-            body = await request.json()
+            raw_body = await read_bounded_body(request, cfg.max_request_body_bytes)
+        except PayloadTooLargeError:
+            return JSONResponse(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                content={
+                    "error": {
+                        "message": (
+                            f"Request body exceeds maximum allowed size ({cfg.max_request_body_bytes} bytes)."
+                        ),
+                        "code": "payload_too_large",
+                    }
+                },
+            )
+
+        try:
+            body = json.loads(raw_body)
         except Exception:
             return JSONResponse(
                 status_code=status.HTTP_400_BAD_REQUEST,
