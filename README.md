@@ -6,7 +6,7 @@
 [![Docker](https://img.shields.io/badge/Docker-Multi--Stage-2496ED.svg)](Dockerfile)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-面向大语言模型应用的开源 **智能安全防火墙（LLM Security Gateway）** —— 兼容标准 OpenAI `/v1/chat/completions` 接口协议，提供**三路提示词注入检测**、**SSE 流式敏感信息（PII）实时打码**、**按 API Key 限流与异步审计日志**、**200 条攻防量化评测基准**以及 **MCP Server 静态安全扫描**。
+面向大语言模型与 AI Agent 应用的开源 **智能安全防火墙与运行时保镖（LLM Security Gateway v2.0）** —— 兼容标准 OpenAI `/v1/chat/completions` 接口协议，提供**四路漏斗提示词注入检测（含 ONNX INT8 与 Stage 4 灰区复核）**、**SSE 流式敏感信息（PII）实时打码**、**Agent 工具调用意图一致性熔断**、**多轮渐进式越狱检测与 RAG 精准净化**、**MCP 静态扫描 + 运行时防 Rug Pull 透明代理**、**Claude Code / Cursor 本地安全审计 Hook**，以及 **Prometheus `/metrics` + 内置零构建安全控制台 `/dashboard`**。
 
 ---
 
@@ -48,28 +48,40 @@ flowchart LR
 ```text
 llm-sec-gateway/
 ├── config/
-│   └── rules.yaml              # 安全检测、语义锚点与 PII 脱敏规则（支持 mtime 热加载）
+│   └── rules.yaml              # 注入检测、语义锚点、PII、Tool Guard、Session & RAG 规则（热加载）
 ├── docs/
 │   ├── THREAT_MODEL.md         # OWASP LLM Top 10 & Agentic Top 10 威胁建模
-│   ├── BENCHMARK_REPORT.md     # 200 条样本基线 vs 三路语义全开量化评测报告
+│   ├── BENCHMARK_REPORT.md     # 300 样本攻防基准（v1.0 200 样本 + v2.0 100 Agent 样本 + DeepSeek 实测）
 │   └── MCP_SCAN_REPORT.md      # 开源 MCP Server 生态静态扫描实测报告
 ├── gateway/
-│   ├── main.py                 # FastAPI 应用入口、健康检查与审计查询 API
+│   ├── main.py                 # FastAPI 入口、/health、/v1/audit/*、/metrics、/dashboard、/v1/guard/inspect
 │   ├── config.py               # 环境变量配置（pydantic-settings）
-│   ├── proxy.py                # 异步流式反向代理与 5 层安全管道
-│   └── audit_db.py             # aiosqlite WAL 异步审计日志存储
+│   ├── proxy.py                # 异步流式反向代理与全栈安全管道
+│   ├── audit_db.py             # aiosqlite WAL 审计日志 & session_risks 跨请求会话存储
+│   ├── metrics.py              # 零依赖 Prometheus 指标采集器（text exposition 0.0.4）
+│   └── dashboard.py            # 内置零构建单页 Web 安全控制台（离线可用）
 ├── guard_core/
 │   ├── rule_loader.py          # YAML 校验、正则预编译、故障安全 mtime 热加载
-│   ├── detector.py             # 三路提示词注入检测引擎（解码 / 正则 / 语义）
-│   ├── pii_masker.py           # 身份证校验 + SSE 滑动窗口 PII 打码 & Presidio
-│   └── rate_limiter.py         # 按 API Key 滑动时间窗限流与输入长度守卫
-├── benchmark/
-│   ├── datasets/               # 150 攻击 + 50 正常边界 JSONL 数据集
-│   └── run_eval.py             # TPR / FPR / P95 延迟自动化跑分脚本
+│   ├── detector.py             # 四路注入检测引擎（解码 / 正则 / MiniLM & ONNX INT8 / Stage 4 灰区裁判）
+│   ├── pii_masker.py           # 身份证 ISO 7064 校验 + SSE 滑动窗口 PII 打码 & Presidio
+│   ├── rate_limiter.py         # 按 API Key 滑动时间窗限流与输入长度守卫
+│   ├── tool_guard.py           # Agent 工具调用 L1 策略 + L2 意图一致性校验 & SSE 流式原子熔断
+│   └── session_guard.py        # 多轮 Crescendo 越狱 & 跨轮拼接检测 + RAG 精准净化 / Spotlighting
 ├── mcp_scanner/
-│   └── scanner.py              # MCP Server 静态安全扫描插件（进阶扩展）
-├── tests/                      # pytest 全阶段单元测试套件
-├── Dockerfile                  # 多阶段非 root 生产镜像
+│   └── scanner.py              # MCP Server 静态安全扫描插件（CLI: llm-sec-mcp-scan）
+├── mcp_proxy/
+│   ├── pin_store.py            # SHA-256 Tool Pinning 防 Rug Pull 指纹存储
+│   ├── inspector.py            # JSON-RPC 2.0 MCP 运行时双向检测与净化引擎
+│   └── proxy.py                # Stdio & Streamable HTTP MCP 透明安全代理（CLI: llm-sec-mcp-proxy）
+├── agent_hooks/
+│   ├── pre_tool_use.py         # Claude Code / Cursor PreToolUse 本地安全审计处理器
+│   └── installer.py            # 幂等无损 Hook 一键安装/卸载工具（CLI: llm-sec-hook）
+├── benchmark/
+│   ├── datasets/               # v1.0 200 样本 + v2.0 100 Agent/多轮/MCP 样本（共 300 样本）
+│   ├── run_eval.py             # TPR / FPR / P95 延迟自动化跑分脚本（CLI: llm-sec-eval）
+│   └── export_onnx.py          # MiniLM 动态 INT8 ONNX 量化导出脚本
+├── tests/                      # pytest 全阶段单元测试套件（114 passed, 0 warnings）
+├── Dockerfile                  # 多阶段非 root 生产镜像（支持 INSTALL_ML / INSTALL_ONNX）
 ├── docker-compose.yml          # 一键容器编排（配置只读热挂载 + 审计持久卷）
 ├── CONTRIBUTING.md             # 贡献指南与规则提交规范
 └── .github/workflows/ci.yml    # GitHub Actions Lint + Test + Benchmark 回归门禁
@@ -95,7 +107,7 @@ llm-sec-gateway/
 - [x] **阶段十（v2.0-M3）**：MCP 运行时透明安全代理（`mcp_proxy`）与防 Rug Pull 工具指纹锁定
 - [x] **阶段十一（v2.0-M4）**：Coding Agent 本地安全审计 Hook（Claude Code / Cursor `PreToolUse` 一键挂载）
 - [x] **阶段十二（v2.0-M5）**：ONNX Runtime INT8 语义推理加速 + Stage 4 灰区复核（LLM-as-a-Judge）
-- [ ] **阶段十三（v2.0-M6）**：Prometheus `/metrics` + 内置零构建安全控制台 `/dashboard` 与 v2.0 300 样本基准封版
+- [x] **阶段十三（v2.0-M6）**：Prometheus `/metrics` + 内置零构建安全控制台 `/dashboard` 与 v2.0 300 样本基准封版
 
 ---
 
@@ -150,13 +162,22 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 curl "http://127.0.0.1:8000/v1/audit/logs?limit=20&blocked_only=true"
 curl http://127.0.0.1:8000/v1/audit/summary
 
-# 5. 代码检查、单元测试与 200 条攻防量化评测
+# 5. 代码检查、单元测试与 300 条攻防量化评测
 ruff check .
 pytest -v
-python -m benchmark.run_eval --mode both --report-out docs/BENCHMARK_REPORT.md
+python -m benchmark.run_eval --mode core --include-v2 --fail-under-tpr 0.90 --max-fpr 0.01
 
-# 6. 运行 MCP Server 静态安全扫描插件
-python -m mcp_scanner.scanner /path/to/mcp-server --format markdown --fail-on high
+# 6. 打开内置 Web 安全控制台 & Prometheus 指标
+# 浏览器访问 http://127.0.0.1:8000/dashboard
+curl http://127.0.0.1:8000/metrics
+
+# 7. MCP 静态扫描 & 运行时防 Rug Pull 代理
+llm-sec-mcp-scan /path/to/mcp-server --format markdown --fail-on high
+llm-sec-mcp-proxy stdio --server-id local-fs -- python -m your_mcp_server
+
+# 8. 为 Claude Code / Cursor 一键挂载本地 PreToolUse 安全审计 Hook
+llm-sec-hook install --target claude-code
+llm-sec-hook install --target cursor
 ```
 
 ---

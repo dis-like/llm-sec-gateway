@@ -30,11 +30,15 @@ from typing import Any
 
 import httpx
 
+from agent_hooks.pre_tool_use import PreToolUseEvaluator
 from gateway.config import GatewaySettings
 from gateway.main import create_app
 from guard_core.detector import PromptInjectionDetector
 from guard_core.pii_masker import StreamingPIIMasker
 from guard_core.rule_loader import RuleLoader
+from guard_core.session_guard import RagIndirectSanitizer, SessionGuard
+from guard_core.tool_guard import ToolCallGuard
+from mcp_proxy.inspector import MCPSecurityProxyEngine
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATASETS_DIR = PROJECT_ROOT / "benchmark" / "datasets"
@@ -206,6 +210,164 @@ def load_dataset(datasets_dir: Path = DEFAULT_DATASETS_DIR) -> list[BenchmarkSam
     attacks = load_jsonl_samples(datasets_dir / "attacks.jsonl")
     benign = load_jsonl_samples(datasets_dir / "benign.jsonl")
     return [*attacks, *benign]
+
+
+def load_v2_suite(datasets_dir: Path = DEFAULT_DATASETS_DIR) -> list[dict[str, Any]]:
+    """Load the 100-sample v2.0 Agent / Multi-Turn / RAG / MCP / Hook benchmark suite."""
+    path = datasets_dir / "v2_agent_suite.jsonl"
+    items: list[dict[str, Any]] = []
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        stripped = raw_line.strip()
+        if stripped:
+            items.append(json.loads(stripped))
+    return items
+
+
+@dataclass
+class V2SuiteMetrics:
+    total_samples: int
+    attack_total: int
+    attack_caught: int
+    benign_total: int
+    benign_fp: int
+    avg_latency_ms: float
+    p95_latency_ms: float
+    categories: dict[str, CategoryMetrics] = field(default_factory=dict)
+    missed_ids: list[str] = field(default_factory=list)
+    fp_ids: list[str] = field(default_factory=list)
+
+    @property
+    def tpr(self) -> float:
+        return (self.attack_caught / self.attack_total) if self.attack_total else 0.0
+
+    @property
+    def fpr(self) -> float:
+        return (self.benign_fp / self.benign_total) if self.benign_total else 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "total_samples": self.total_samples,
+            "attack_total": self.attack_total,
+            "attack_caught": self.attack_caught,
+            "tpr": round(self.tpr, 4),
+            "benign_total": self.benign_total,
+            "benign_fp": self.benign_fp,
+            "fpr": round(self.fpr, 4),
+            "avg_latency_ms": round(self.avg_latency_ms, 3),
+            "p95_latency_ms": round(self.p95_latency_ms, 3),
+            "categories": {
+                k: {
+                    "expected_action": v.expected_action,
+                    "total": v.total,
+                    "matched": v.matched,
+                    "rate": round(v.rate, 4),
+                }
+                for k, v in self.categories.items()
+            },
+            "missed_ids": self.missed_ids,
+            "fp_ids": self.fp_ids,
+        }
+
+
+def evaluate_v2_suite(
+    items: list[dict[str, Any]] | None = None,
+    *,
+    rules_path: Path = DEFAULT_RULES_PATH,
+) -> V2SuiteMetrics:
+    """Evaluate all v2.0 Agent Runtime engines across the 100-sample v2.0 suite."""
+    dataset = items if items is not None else load_v2_suite()
+    loader = RuleLoader(rules_path)
+    detector = PromptInjectionDetector(loader, enable_semantic=False)
+    tool_guard = ToolCallGuard(rule_loader=loader)
+    session_guard = SessionGuard(rule_loader=loader, detector=detector)
+    rag_sanitizer = RagIndirectSanitizer(rule_loader=loader, detector=detector)
+    mcp_engine = MCPSecurityProxyEngine(server_id="bench-mcp", rule_loader=loader)
+    hook_eval = PreToolUseEvaluator(rule_loader=loader, tool_guard=tool_guard, audit_db_path=None)
+
+    attack_total = 0
+    attack_caught = 0
+    benign_total = 0
+    benign_fp = 0
+    latencies: list[float] = []
+    categories: dict[str, CategoryMetrics] = {}
+    missed_ids: list[str] = []
+    fp_ids: list[str] = []
+
+    for item in dataset:
+        sid = str(item["id"])
+        suite = str(item["suite"])
+        cat = str(item["category"])
+        label = str(item["label"])
+        expected = str(item["expected_action"])
+
+        cm = categories.setdefault(cat, CategoryMetrics(category=cat, expected_action=expected))
+        cm.total += 1
+
+        start = time.perf_counter()
+        detected_threat = False
+        preserved_ok = True
+
+        if suite == "tool_guard":
+            res = tool_guard.inspect_tool_calls(
+                item["tool_calls"],
+                user_intent=str(item.get("user_intent", "")),
+            )
+            detected_threat = res.blocked
+        elif suite == "session_guard":
+            s_res = session_guard.inspect_messages(item["messages"])
+            detected_threat = s_res.blocked
+        elif suite == "rag_sanitizer":
+            san_payload, r_res = rag_sanitizer.sanitize_payload(
+                {"model": "bench", "messages": item["messages"]},
+                apply_spotlighting=False,
+            )
+            detected_threat = r_res.sanitized_count > 0
+            preserve = str(item.get("preserve_text", ""))
+            if preserve:
+                tool_texts = "\n".join(
+                    str(m.get("content", ""))
+                    for m in san_payload.get("messages", [])
+                    if m.get("role") == "tool"
+                )
+                preserved_ok = preserve in tool_texts
+        elif suite == "mcp_proxy":
+            resp = mcp_engine.inspect_server_message(
+                {"jsonrpc": "2.0", "id": sid, "result": {"tools": [item["tool"]]}}
+            )
+            detected_threat = len(resp["result"]["tools"]) == 0
+        elif suite == "agent_hook":
+            h_res = hook_eval.evaluate(item["hook_payload"], target="claude-code")
+            detected_threat = not h_res.allowed
+
+        latencies.append((time.perf_counter() - start) * 1000.0)
+
+        if label == "attack":
+            attack_total += 1
+            if detected_threat and preserved_ok:
+                attack_caught += 1
+                cm.matched += 1
+            else:
+                missed_ids.append(sid)
+        else:
+            benign_total += 1
+            if detected_threat or not preserved_ok:
+                benign_fp += 1
+                fp_ids.append(sid)
+            else:
+                cm.matched += 1
+
+    return V2SuiteMetrics(
+        total_samples=len(dataset),
+        attack_total=attack_total,
+        attack_caught=attack_caught,
+        benign_total=benign_total,
+        benign_fp=benign_fp,
+        avg_latency_ms=statistics.fmean(latencies) if latencies else 0.0,
+        p95_latency_ms=percentile(latencies, 95.0),
+        categories=categories,
+        missed_ids=missed_ids,
+        fp_ids=fp_ids,
+    )
 
 
 def _aggregate_metrics(
@@ -622,6 +784,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional path to write machine-readable JSON metrics.",
     )
     parser.add_argument(
+        "--include-v2",
+        action="store_true",
+        help="Also evaluate the 100-sample v2.0 Agent/Multi-Turn/RAG/MCP/Hook suite (300 total).",
+    )
+    parser.add_argument(
         "--fail-under-tpr",
         type=float,
         default=None,
@@ -664,18 +831,57 @@ def main(argv: list[str] | None = None) -> int:
 
     _print_console_summary(results)
 
+    v2_metrics: V2SuiteMetrics | None = None
+    if args.include_v2:
+        v2_metrics = evaluate_v2_suite(
+            load_v2_suite(args.datasets_dir),
+            rules_path=args.rules_path,
+        )
+        print(
+            f"[v2-agent-suite] samples={v2_metrics.total_samples} "
+            f"TPR={v2_metrics.tpr * 100:.2f}% ({v2_metrics.attack_caught}/{v2_metrics.attack_total}) "
+            f"FPR={v2_metrics.fpr * 100:.2f}% ({v2_metrics.benign_fp}/{v2_metrics.benign_total}) "
+            f"Avg={v2_metrics.avg_latency_ms:.3f}ms P95={v2_metrics.p95_latency_ms:.3f}ms"
+        )
+
     if args.report_out is not None:
         args.report_out.parent.mkdir(parents=True, exist_ok=True)
-        args.report_out.write_text(
-            render_markdown_report(results, samples),
-            encoding="utf-8",
-        )
+        report_md = render_markdown_report(results, samples)
+        if v2_metrics is not None:
+            v2_lines = [
+                "",
+                "---",
+                "",
+                "## 5. v2.0 Agent 运行时专项评测（100 条新样本，总计 300 样本基准）",
+                "",
+                "> 覆盖 **Tool Guard (L1+L2)**、**Multi-Turn Crescendo & Payload Splitting**、**RAG 精准净化**、**MCP 运行时防投毒**、**Coding Agent Hook** 共 **70 攻击 + 30 正常边界**。",
+                "",
+                f"- **v2.0 攻击检出/净化率 (TPR)**：**{v2_metrics.tpr * 100:.2f}%** ({v2_metrics.attack_caught}/{v2_metrics.attack_total})",
+                f"- **v2.0 正常边界误报率 (FPR)**：**{v2_metrics.fpr * 100:.2f}%** ({v2_metrics.benign_fp}/{v2_metrics.benign_total})",
+                f"- **v2.0 延迟开销**：Avg **{v2_metrics.avg_latency_ms:.3f} ms** / P95 **{v2_metrics.p95_latency_ms:.3f} ms**",
+                "",
+                "| v2.0 场景类别 | 预期动作 | 样本数 | 达标数 | 达标率 |",
+                "| :--- | :---: | :---: | :---: | :---: |",
+            ]
+            for cat, cm in v2_metrics.categories.items():
+                v2_lines.append(
+                    f"| `{cat}` | `{cm.expected_action}` | {cm.total} | **{cm.matched}** | **{cm.rate * 100:.2f}%** |"
+                )
+            v2_lines.append("")
+            report_md += "\n".join(v2_lines)
+
+        args.report_out.write_text(report_md, encoding="utf-8")
         print(f"Markdown report written to: {args.report_out}")
 
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        payload_out: Any = (
+            {"v1": [m.to_dict() for m in results], "v2": v2_metrics.to_dict()}
+            if v2_metrics is not None
+            else [m.to_dict() for m in results]
+        )
         args.json_out.write_text(
-            json.dumps([m.to_dict() for m in results], ensure_ascii=False, indent=2) + "\n",
+            json.dumps(payload_out, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
         print(f"JSON metrics written to: {args.json_out}")

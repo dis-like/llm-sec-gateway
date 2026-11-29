@@ -26,6 +26,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from gateway.audit_db import AuditDatabase, AuditRecord, estimate_tokens
 from gateway.config import GatewaySettings
+from gateway.metrics import MetricsRegistry
 from guard_core.detector import DetectionResult, PromptInjectionDetector
 from guard_core.pii_masker import PIIMaskResult, SSEStreamPIISession, StreamingPIIMasker
 from guard_core.rate_limiter import (
@@ -338,7 +339,23 @@ def _schedule_audit(
     background_tasks: BackgroundTasks,
     audit_db: AuditDatabase | None,
     record: AuditRecord,
+    *,
+    metrics: MetricsRegistry | None = None,
+    tool_calls_blocked: int = 0,
+    rag_sanitized: int = 0,
 ) -> None:
+    if metrics is not None:
+        metrics.record_request(
+            action=record.action,
+            stage=record.detect_stage,
+            status_code=record.status_code,
+            blocked=record.blocked,
+            overhead_ms=record.gateway_overhead_ms,
+            pii_input_redacted=record.pii_input_redacted,
+            pii_output_redacted=record.pii_output_redacted,
+            tool_calls_blocked=tool_calls_blocked,
+            rag_sanitized=rag_sanitized,
+        )
     if audit_db is not None:
         background_tasks.add_task(audit_db.safe_write_record, record)
 
@@ -397,6 +414,7 @@ async def chat_completions_proxy(
     request_id = request.headers.get("x-request-id") or f"gw-{uuid.uuid4().hex[:12]}"
     cfg: GatewaySettings = request.app.state.settings
     audit_db: AuditDatabase | None = getattr(request.app.state, "audit_db", None)
+    metrics: MetricsRegistry | None = getattr(request.app.state, "metrics", None)
 
     client_id = extract_client_id(
         authorization=request.headers.get("authorization"),
@@ -430,6 +448,7 @@ async def chat_completions_proxy(
                 estimated_tokens=0,
                 reason=reason,
             ),
+            metrics=metrics,
         )
         return _openai_error(
             status_code=status.HTTP_413_CONTENT_TOO_LARGE,
@@ -491,6 +510,7 @@ async def chat_completions_proxy(
                     estimated_tokens=est_tokens,
                     reason=rl_result.reason,
                 ),
+                metrics=metrics,
             )
             return _openai_error(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -567,6 +587,7 @@ async def chat_completions_proxy(
                     estimated_tokens=est_tokens,
                     reason=detection.reason,
                 ),
+                metrics=metrics,
             )
             details: dict[str, Any] = {
                 "rule_ids": detection.matched_rule_ids,
@@ -654,6 +675,7 @@ async def chat_completions_proxy(
                     estimated_tokens=est_tokens,
                     reason=session_result.reason,
                 ),
+                metrics=metrics,
             )
             return _openai_error(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -726,6 +748,8 @@ async def chat_completions_proxy(
         **rate_limit_headers,
     }
 
+    rag_sanitized_count = rag_result.sanitized_count if rag_result is not None else 0
+
     if is_stream:
         return await _forward_streaming(
             client=client,
@@ -739,6 +763,8 @@ async def chat_completions_proxy(
             user_intent=user_intent,
             background_tasks=background_tasks,
             audit_db=audit_db,
+            metrics=metrics,
+            rag_sanitized_count=rag_sanitized_count,
             client_id=client_id,
             model_name=model_name,
             detection=detection,
@@ -761,6 +787,8 @@ async def chat_completions_proxy(
         request=request,
         background_tasks=background_tasks,
         audit_db=audit_db,
+        metrics=metrics,
+        rag_sanitized_count=rag_sanitized_count,
         client_id=client_id,
         model_name=model_name,
         detection=detection,
@@ -850,6 +878,8 @@ async def _forward_non_streaming(
     request: Request,
     background_tasks: BackgroundTasks,
     audit_db: AuditDatabase | None,
+    metrics: MetricsRegistry | None,
+    rag_sanitized_count: int,
     client_id: str,
     model_name: str,
     detection: DetectionResult | None,
@@ -998,6 +1028,9 @@ async def _forward_non_streaming(
             tool_risk=tool_result.risk_level if tool_result is not None else "none",
             tool_reason=tool_result.reason if tool_result is not None else "",
         ),
+        metrics=metrics,
+        tool_calls_blocked=tool_result.tool_calls_blocked if tool_result is not None else 0,
+        rag_sanitized=rag_sanitized_count,
     )
 
     response_headers = {
@@ -1029,6 +1062,8 @@ async def _forward_streaming(
     user_intent: str,
     background_tasks: BackgroundTasks,
     audit_db: AuditDatabase | None,
+    metrics: MetricsRegistry | None,
+    rag_sanitized_count: int,
     client_id: str,
     model_name: str,
     detection: DetectionResult | None,
@@ -1140,7 +1175,7 @@ async def _forward_streaming(
         tool_guard.create_sse_session(user_intent=user_intent) if tool_guard is not None else None
     )
 
-    if audit_db is not None:
+    if audit_db is not None or metrics is not None:
 
         async def _persist_stream_audit() -> None:
             record = _compose_allowed_audit_record(
@@ -1160,7 +1195,20 @@ async def _forward_streaming(
                 tool_risk=tool_session.risk_level if tool_session is not None else "none",
                 tool_reason=tool_session.reason if tool_session is not None else "",
             )
-            await audit_db.safe_write_record(record)
+            if metrics is not None:
+                metrics.record_request(
+                    action=record.action,
+                    stage=record.detect_stage,
+                    status_code=record.status_code,
+                    blocked=record.blocked,
+                    overhead_ms=record.gateway_overhead_ms,
+                    pii_input_redacted=record.pii_input_redacted,
+                    pii_output_redacted=record.pii_output_redacted,
+                    tool_calls_blocked=tool_session.total_blocked if tool_session is not None else 0,
+                    rag_sanitized=rag_sanitized_count,
+                )
+            if audit_db is not None:
+                await audit_db.safe_write_record(record)
 
         background_tasks.add_task(_persist_stream_audit)
 

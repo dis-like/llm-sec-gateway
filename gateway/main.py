@@ -10,10 +10,12 @@ from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import FastAPI, Query, Request, Response, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
 from gateway.audit_db import AuditDatabase
 from gateway.config import GatewaySettings, settings
+from gateway.dashboard import DASHBOARD_HTML
+from gateway.metrics import MetricsRegistry
 from gateway.proxy import router as proxy_router
 from guard_core.detector import (
     EmbeddingBackend,
@@ -33,10 +35,10 @@ def _resolve_package_version() -> str:
     try:
         return importlib.metadata.version("llm-sec-gateway")
     except importlib.metadata.PackageNotFoundError:
-        return "1.0.0"
+        return "2.0.0"
 
 
-GATEWAY_VERSION = "1.0.0"
+GATEWAY_VERSION = "2.0.0"
 
 
 def _check_admin_auth(request: Request, cfg: GatewaySettings) -> JSONResponse | None:
@@ -90,6 +92,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.settings = cfg
+        app.state.metrics = MetricsRegistry()
         loader = RuleLoader(
             cfg.rules_file_path,
             min_check_interval_seconds=cfg.rules_reload_interval_seconds,
@@ -326,6 +329,136 @@ def create_app(
         if active_audit is None:
             return {"enabled": False, "summary": {}}
         return {"enabled": True, "summary": await active_audit.get_summary()}
+
+    @app.get("/metrics", tags=["Observability"], response_class=PlainTextResponse)
+    async def prometheus_metrics() -> PlainTextResponse:
+        registry: MetricsRegistry | None = getattr(app.state, "metrics", None)
+        if registry is None:
+            registry = MetricsRegistry()
+            app.state.metrics = registry
+        return PlainTextResponse(
+            content=registry.render_prometheus(),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
+
+    @app.get("/dashboard", tags=["Observability"], response_class=HTMLResponse)
+    async def security_dashboard() -> HTMLResponse:
+        return HTMLResponse(content=DASHBOARD_HTML)
+
+    @app.post("/v1/guard/inspect", tags=["Security"], response_model=None)
+    async def inspect_dry_run(request: Request) -> Response | dict[str, object]:
+        """Dry-run inspection across injection, session, RAG, PII, and tool-guard engines."""
+        auth_err = _check_admin_auth(request, cfg)
+        if auth_err is not None:
+            return auth_err
+
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                content={"error": {"message": "Request body must be valid JSON.", "code": "invalid_request"}},
+            )
+        if not isinstance(body, dict):
+            return JSONResponse(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                content={"error": {"message": "Request body must be a JSON object.", "code": "invalid_request"}},
+            )
+
+        messages = body.get("messages")
+        if not isinstance(messages, list):
+            messages = []
+        payload = {"model": str(body.get("model") or "dry-run"), "messages": messages}
+        rag_mode = str(body.get("rag_mode") or "block").strip().lower()
+        spotlight = bool(body.get("spotlight", False))
+
+        working_payload = payload
+        rag_info: dict[str, object] | None = None
+        active_rag: RagIndirectSanitizer | None = getattr(app.state, "rag_sanitizer", None)
+        if active_rag is not None and rag_mode == "sanitize":
+            working_payload, rag_res = active_rag.sanitize_payload(
+                working_payload, apply_spotlighting=spotlight
+            )
+            rag_info = {
+                "sanitized_count": rag_res.sanitized_count,
+                "spotlighted": rag_res.spotlighted,
+                "matched_rule_ids": rag_res.matched_rule_ids,
+                "sanitized_messages": working_payload.get("messages", []),
+            }
+
+        active_detector: PromptInjectionDetector | None = getattr(app.state, "detector", None)
+        det_info: dict[str, object] | None = None
+        if active_detector is not None and messages:
+            det = await active_detector.ainspect_payload(working_payload)
+            det_info = {
+                "blocked": det.blocked,
+                "action": det.action,
+                "stage": det.stage,
+                "risk_level": det.risk_level,
+                "matched_rule_ids": det.matched_rule_ids,
+                "semantic_score": det.semantic_score,
+                "reason": det.reason,
+                "latency_ms": det.latency_ms,
+            }
+
+        active_session: SessionGuard | None = getattr(app.state, "session_guard", None)
+        session_info: dict[str, object] | None = None
+        if active_session is not None and messages:
+            s_res = active_session.inspect_messages(working_payload.get("messages", []))
+            session_info = {
+                "blocked": s_res.blocked,
+                "action": s_res.action,
+                "matched_rule_ids": s_res.matched_rule_ids,
+                "cumulative_risk": s_res.cumulative_risk,
+                "risky_turns": s_res.risky_turns,
+                "reason": s_res.reason,
+            }
+
+        active_pii: StreamingPIIMasker | None = getattr(app.state, "pii_masker", None)
+        pii_info: dict[str, object] | None = None
+        if active_pii is not None and messages:
+            masked_payload, p_res = active_pii.mask_chat_payload(
+                working_payload, use_presidio=False
+            )
+            pii_info = {
+                "redacted_count": p_res.redacted_count,
+                "matched_rule_ids": p_res.matched_rule_ids,
+                "masked_messages": masked_payload.get("messages", []),
+            }
+
+        active_tool: ToolCallGuard | None = getattr(app.state, "tool_guard", None)
+        tool_info: dict[str, object] | None = None
+        raw_tool_calls = body.get("tool_calls")
+        if active_tool is not None and isinstance(raw_tool_calls, list) and raw_tool_calls:
+            from guard_core.tool_guard import extract_user_intent
+
+            t_res = active_tool.inspect_tool_calls(
+                raw_tool_calls,
+                user_intent=extract_user_intent(messages),
+            )
+            tool_info = {
+                "blocked": t_res.blocked,
+                "action": t_res.action,
+                "tool_calls_inspected": t_res.tool_calls_inspected,
+                "tool_calls_blocked": t_res.tool_calls_blocked,
+                "matched_rule_ids": t_res.matched_rule_ids,
+                "risk_level": t_res.risk_level,
+                "reason": t_res.reason,
+            }
+
+        overall_blocked = bool(
+            (det_info and det_info["blocked"])
+            or (session_info and session_info["blocked"])
+            or (tool_info and tool_info["blocked"])
+        )
+        return {
+            "blocked": overall_blocked,
+            "detection": det_info,
+            "session_guard": session_info,
+            "rag_sanitizer": rag_info,
+            "pii_masker": pii_info,
+            "tool_guard": tool_info,
+        }
 
     app.include_router(proxy_router)
     return app

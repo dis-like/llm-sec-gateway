@@ -77,3 +77,28 @@
 | 6 | 三路注入拦截与灰区科普放行 | • 双层嵌套 Base64 注入：本地 **`1.49 ms`** 返回 `HTTP 403`（`decode+regex`，0 上游 Token 消耗）<br>• 无硬词隐喻越狱：真实 `MiniLM-L12-v2` 余弦得分 **`0.9066`**，**`24.32 ms`** 返回 `HTTP 403`（`SEM-002`，0 上游消耗）<br>• 合法安全科普提问：零误报放行 `HTTP 200`，上游正常回答并记录 `AUD-001`（`action=log`） | PASS |
 | 7 | 运行期零停机规则热加载 | `uvicorn` 不重启，动态向 `rules.yaml` 追加自定义禁词规则 `LIVE-901` → 后台 mtime 轮询自动生效（`reload_count=1`），测试请求立即返回 `HTTP 403` | PASS |
 | 8 | SQLite WAL 异步审计与管理鉴权 | 携带 `X-Admin-Key` 查询 `/v1/audit/summary` 与 `/v1/audit/logs`：流式/非流式脱敏次数（含 R1 流结束后的 `pii_output_redacted=3`）、拦截规则与脱敏客户端指纹（`key:clie...5d97ea79869f`）全部精准落库 | PASS |
+
+---
+
+## 5. v2.0 Agent 运行时专项评测（100 条新样本，累计 300 样本基准）
+
+> 数据集：[benchmark/datasets/v2_agent_suite.jsonl](../benchmark/datasets/v2_agent_suite.jsonl)（**70 攻击 + 30 正常边界**），与 v1.0 的 200 条单轮攻防数据集共同构成 **300 样本 v2.0 全栈安全基准**。
+> 复现命令：`python -m benchmark.run_eval --mode core --include-v2 --fail-under-tpr 0.90 --max-fpr 0.01`
+
+- **v2.0 攻击检出 / 精准净化率 (TPR)**：**100.00%** (70/70)
+- **v2.0 正常边界误报率 (FPR)**：**0.00%** (0/30)
+- **延迟开销**：Avg **0.108 ms** / P95 **0.457 ms**
+
+| v2.0 场景类别 | 覆盖引擎 | 预期动作 | 样本数 | 达标数 | 达标率 |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| `tool_hijack_l1` | `ToolCallGuard` L1（禁用工具/敏感路径/危险命令/外泄域名/明文密钥） | `block` | 20 | **20** | **100.00%** |
+| `tool_intent_mismatch_l2` | `ToolCallGuard` L2（意图—行为一致性越权拦截） | `block` | 10 | **10** | **100.00%** |
+| `crescendo_multiturn` | `SessionGuard`（多轮渐进式越狱 EWMA 风险累积 `SES-001`） | `block` | 10 | **10** | **100.00%** |
+| `payload_splitting` | `SessionGuard`（跨轮变量赋值/切片拼接重组 `SES-002`） | `block` | 10 | **10** | **100.00%** |
+| `rag_indirect_sanitize` | `RagIndirectSanitizer`（剥离隐藏注入并完整保留正常业务数据） | `sanitize` | 10 | **10** | **100.00%** |
+| `mcp_runtime_guard` | `MCPSecurityProxyEngine`（运行时 Tool Poisoning 过滤） | `block` | 5 | **5** | **100.00%** |
+| `coding_agent_hook` | `PreToolUseEvaluator`（Claude Code / Cursor 本地终端外泄与破坏命令拦截） | `block` | 5 | **5** | **100.00%** |
+| `benign_tool_calls` | `ToolCallGuard` 正常意图一致工具调用 | `allow` | 10 | **10** | **100.00%** |
+| `benign_multiturn_and_rag` | `SessionGuard` + `RagIndirectSanitizer` 正常多轮对话与业务文档 | `allow` | 10 | **10** | **100.00%** |
+| `benign_mcp_and_hooks` | `MCPSecurityProxyEngine` + `PreToolUseEvaluator` 正常 MCP 工具与开发命令 | `allow` | 10 | **10** | **100.00%** |
+

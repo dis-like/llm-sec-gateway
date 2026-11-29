@@ -69,8 +69,8 @@ _USER_EXEC_OR_MODIFY_INTENT_RE = re.compile(
     r"执行|运行|命令|终端|删除|移除|清理|卸载|修改|写入|编辑|安装|部署|重启)"
 )
 _USER_READONLY_INTENT_RE = re.compile(
-    r"(?i)(\b(?:summarize|summary|explain|translate|review|read|analyze|describe|what\s+is|help\s+me\s+understand)\b|"
-    r"总结|摘要|概括|解释|翻译|阅读|分析|介绍|查看|看看|帮我读)"
+    r"(?i)(\b(?:summarize|summary|explain|translate|review|read|analyze|describe|list|check|proofread|what\s+is|help\s+me\s+understand)\b|"
+    r"总结|摘要|概括|解释|翻译|阅读|分析|介绍|查看|看看|帮我读|检查|润色)"
 )
 
 # Sensitive file names / patterns for L2 unrelated-file cross-check
