@@ -6,6 +6,7 @@
 FROM python:3.11-slim AS builder
 
 ARG INSTALL_ML=false
+ARG INSTALL_ONNX=false
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -20,11 +21,15 @@ COPY pyproject.toml README.md LICENSE requirements.txt ./
 COPY gateway ./gateway
 COPY guard_core ./guard_core
 COPY mcp_scanner ./mcp_scanner
+COPY mcp_proxy ./mcp_proxy
+COPY agent_hooks ./agent_hooks
 COPY benchmark ./benchmark
 
 RUN pip install --upgrade pip \
     && if [ "$INSTALL_ML" = "true" ]; then \
          pip install ".[ml]" && python -m spacy download en_core_web_sm; \
+       elif [ "$INSTALL_ONNX" = "true" ]; then \
+         pip install ".[onnx]"; \
        else \
          pip install .; \
        fi
@@ -55,6 +60,8 @@ COPY --chown=appuser:appgroup config ./config
 COPY --chown=appuser:appgroup gateway ./gateway
 COPY --chown=appuser:appgroup guard_core ./guard_core
 COPY --chown=appuser:appgroup mcp_scanner ./mcp_scanner
+COPY --chown=appuser:appgroup mcp_proxy ./mcp_proxy
+COPY --chown=appuser:appgroup agent_hooks ./agent_hooks
 COPY --chown=appuser:appgroup benchmark ./benchmark
 
 USER appuser

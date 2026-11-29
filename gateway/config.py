@@ -24,6 +24,19 @@ class GatewaySettings(BaseSettings):
     rules_reload_interval_seconds: float = 3.0
     enable_semantic_detection: bool = False
     embedding_model_name: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    embedding_backend_type: str = "sentence_transformers"  # "sentence_transformers" | "onnx"
+    onnx_model_path: str = ""
+    onnx_tokenizer_path: str = ""
+
+    enable_stage4_judge: bool = False
+    judge_base_url: str = ""
+    judge_api_key: str = ""
+    judge_model: str = "deepseek-chat"
+    judge_gray_zone_low: float = 0.45
+    judge_gray_zone_high: float = 0.65
+    judge_timeout_seconds: float = 3.0
+    judge_min_confidence: float = 0.70
+    judge_fail_closed: bool = False
 
     enable_pii_masking: bool = True
     enable_tool_guard: bool = True
