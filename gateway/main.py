@@ -15,7 +15,13 @@ from fastapi.responses import JSONResponse
 from gateway.audit_db import AuditDatabase
 from gateway.config import GatewaySettings, settings
 from gateway.proxy import router as proxy_router
-from guard_core.detector import EmbeddingBackend, PromptInjectionDetector
+from guard_core.detector import (
+    EmbeddingBackend,
+    JudgeBackend,
+    ONNXEmbeddingBackend,
+    OpenAICompatibleJudgeBackend,
+    PromptInjectionDetector,
+)
 from guard_core.pii_masker import PresidioBackend, StreamingPIIMasker
 from guard_core.rate_limiter import RateLimiter
 from guard_core.rule_loader import RuleLoader
@@ -71,6 +77,7 @@ def create_app(
     tool_guard: ToolCallGuard | None = None,
     session_guard: SessionGuard | None = None,
     rag_sanitizer: RagIndirectSanitizer | None = None,
+    judge_backend: JudgeBackend | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI gateway application.
 
@@ -88,12 +95,43 @@ def create_app(
             min_check_interval_seconds=cfg.rules_reload_interval_seconds,
         )
         app.state.rule_loader = loader
+        resolved_embedding_backend = embedding_backend
+        if (
+            resolved_embedding_backend is None
+            and cfg.enable_semantic_detection
+            and cfg.embedding_backend_type.strip().lower() == "onnx"
+            and cfg.onnx_model_path
+            and cfg.onnx_tokenizer_path
+        ):
+            resolved_embedding_backend = ONNXEmbeddingBackend(
+                model_path=cfg.onnx_model_path,
+                tokenizer_path=cfg.onnx_tokenizer_path,
+            )
+
+        resolved_judge_backend = judge_backend
+        if resolved_judge_backend is None and cfg.enable_stage4_judge:
+            judge_url = (cfg.judge_base_url or cfg.upstream_base_url).strip()
+            judge_key = (cfg.judge_api_key or cfg.upstream_api_key).strip()
+            if judge_url:
+                resolved_judge_backend = OpenAICompatibleJudgeBackend(
+                    base_url=judge_url,
+                    api_key=judge_key,
+                    model=cfg.judge_model,
+                    timeout_seconds=cfg.judge_timeout_seconds,
+                )
+
         app.state.detector = detector or PromptInjectionDetector(
             rule_loader=loader,
             enable_semantic=cfg.enable_semantic_detection,
             embedding_model_name=cfg.embedding_model_name,
-            embedding_backend=embedding_backend,
+            embedding_backend=resolved_embedding_backend,
             auto_reload_on_inspect=True,
+            enable_stage4_judge=cfg.enable_stage4_judge,
+            judge_backend=resolved_judge_backend,
+            judge_gray_zone_low=cfg.judge_gray_zone_low,
+            judge_gray_zone_high=cfg.judge_gray_zone_high,
+            judge_min_confidence=cfg.judge_min_confidence,
+            judge_fail_closed=cfg.judge_fail_closed,
         )
 
         if pii_masker is not None:
@@ -239,6 +277,10 @@ def create_app(
             "semantic_rules_loaded": len(ruleset.semantic_rules) if ruleset else 0,
             "semantic_detection_enabled": (
                 active_detector.semantic_enabled if active_detector is not None else False
+            ),
+            "embedding_backend_type": cfg.embedding_backend_type,
+            "stage4_judge_enabled": (
+                active_detector.stage4_judge_enabled if active_detector is not None else False
             ),
             "pii_masking_enabled": active_masker is not None,
             "tool_guard_enabled": active_tool_guard is not None,
