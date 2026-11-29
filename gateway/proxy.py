@@ -34,6 +34,12 @@ from guard_core.rate_limiter import (
     calculate_payload_input_chars,
     extract_client_id,
 )
+from guard_core.tool_guard import (
+    SSEStreamToolGuardSession,
+    ToolCallGuard,
+    ToolGuardResult,
+    extract_user_intent,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +113,17 @@ def _pii_headers(
 
     if rule_ids:
         headers["X-Gateway-PII-Rules"] = ",".join(rule_ids)
+    return headers
+
+
+def _tool_guard_headers(tool_result: ToolGuardResult | None) -> dict[str, str]:
+    if tool_result is None or tool_result.tool_calls_inspected == 0:
+        return {}
+    headers: dict[str, str] = {"X-Gateway-Tool-Action": tool_result.action}
+    if tool_result.tool_calls_blocked > 0:
+        headers["X-Gateway-Tool-Blocked"] = str(tool_result.tool_calls_blocked)
+    if tool_result.matched_rule_ids:
+        headers["X-Gateway-Tool-Rules"] = ",".join(tool_result.matched_rule_ids)
     return headers
 
 
@@ -188,14 +205,15 @@ async def _sse_line_stream(
     upstream_resp: httpx.Response,
     *,
     sse_session: SSEStreamPIISession | None = None,
+    tool_session: SSEStreamToolGuardSession | None = None,
     request_id: str = "",
 ) -> AsyncIterator[bytes]:
-    """Yield SSE lines with optional sliding-window PII masking and always close upstream."""
+    """Yield SSE lines with optional sliding-window PII masking & tool-call circuit breaking."""
     suppress_next_blank = False
 
     try:
         async for line in upstream_resp.aiter_lines():
-            if sse_session is None:
+            if sse_session is None and tool_session is None:
                 yield f"{line}\n".encode()
                 continue
 
@@ -203,7 +221,20 @@ async def _sse_line_stream(
                 suppress_next_blank = False
                 continue
 
-            emitted_lines = sse_session.process_line(line)
+            stage_lines = sse_session.process_line(line) if sse_session is not None else [line]
+            if not stage_lines:
+                if line.startswith("data:"):
+                    suppress_next_blank = True
+                continue
+
+            if tool_session is not None:
+                final_lines: list[str] = []
+                for s_line in stage_lines:
+                    final_lines.extend(tool_session.process_line(s_line))
+                emitted_lines = final_lines
+            else:
+                emitted_lines = stage_lines
+
             if not emitted_lines:
                 if line.startswith("data:"):
                     suppress_next_blank = True
@@ -224,6 +255,20 @@ async def _sse_line_stream(
                     sse_session.total_redacted,
                     request_id,
                     sse_session.matched_rule_ids,
+                )
+
+        if tool_session is not None:
+            remaining_tool_lines = tool_session.flush_all()
+            for out_line in remaining_tool_lines:
+                yield f"{out_line}\n".encode()
+            if remaining_tool_lines:
+                yield b"\n"
+            if tool_session.blocked:
+                logger.warning(
+                    "Circuit-broke %d tool call(s) in SSE stream %s (rules=%s)",
+                    tool_session.total_blocked,
+                    request_id,
+                    tool_session.matched_rule_ids,
                 )
     finally:
         await upstream_resp.aclose()
@@ -490,6 +535,8 @@ async def chat_completions_proxy(
             )
 
     pre_forward_overhead_ms = (time.perf_counter() - gateway_start) * 1000.0
+    tool_guard: ToolCallGuard | None = getattr(request.app.state, "tool_guard", None)
+    user_intent = extract_user_intent(payload.get("messages", []))
 
     cfg: GatewaySettings = request.app.state.settings
     client: httpx.AsyncClient = request.app.state.http_client
@@ -512,6 +559,8 @@ async def chat_completions_proxy(
             request_id=request_id,
             security_headers={**security_headers, **_pii_headers(input_pii)},
             pii_masker=pii_masker,
+            tool_guard=tool_guard,
+            user_intent=user_intent,
             background_tasks=background_tasks,
             audit_db=audit_db,
             client_id=client_id,
@@ -530,6 +579,8 @@ async def chat_completions_proxy(
         request_id=request_id,
         security_headers=security_headers,
         pii_masker=pii_masker,
+        tool_guard=tool_guard,
+        user_intent=user_intent,
         input_pii=input_pii,
         request=request,
         background_tasks=background_tasks,
@@ -555,6 +606,10 @@ def _compose_allowed_audit_record(
     is_stream: bool,
     overhead_ms: float,
     estimated_tokens: int,
+    tool_blocked: bool = False,
+    tool_rules: list[str] | None = None,
+    tool_risk: str = "none",
+    tool_reason: str = "",
 ) -> AuditRecord:
     input_redacted = input_pii.redacted_count if input_pii is not None else 0
     matched_rules: list[str] = []
@@ -563,15 +618,26 @@ def _compose_allowed_audit_record(
     if input_pii is not None:
         matched_rules.extend(input_pii.matched_rule_ids)
     matched_rules.extend(output_pii_rules)
+    if tool_rules:
+        matched_rules.extend(tool_rules)
     matched_rules = list(dict.fromkeys(matched_rules))
 
     action = detection.action if detection is not None else "allow"
-    if action == "allow" and (input_redacted > 0 or output_redacted > 0):
+    if tool_blocked:
+        action = "tool_block"
+    elif tool_rules and action == "allow":
+        action = "log"
+    elif action == "allow" and (input_redacted > 0 or output_redacted > 0):
         action = "mask"
 
     risk_level = detection.risk_level if detection is not None else "none"
-    if risk_level == "none" and (input_redacted > 0 or output_redacted > 0):
+    if tool_risk != "none":
+        risk_level = tool_risk
+    elif risk_level == "none" and (input_redacted > 0 or output_redacted > 0):
         risk_level = "high"
+
+    detect_stage = "tool_guard" if tool_rules else (detection.stage if detection is not None else "none")
+    reason = tool_reason or (detection.reason if detection is not None else "")
 
     return AuditRecord(
         timestamp=datetime.now(UTC),
@@ -579,17 +645,17 @@ def _compose_allowed_audit_record(
         client_id=client_id,
         model=model_name,
         action=action,
-        blocked=False,
+        blocked=tool_blocked,
         matched_rule_ids=matched_rules,
         risk_level=risk_level,
-        detect_stage=detection.stage if detection is not None else "none",
+        detect_stage=detect_stage,
         status_code=status_code,
         is_stream=is_stream,
         pii_input_redacted=input_redacted,
         pii_output_redacted=output_redacted,
         gateway_overhead_ms=overhead_ms,
         estimated_tokens=estimated_tokens,
-        reason=detection.reason if detection is not None else "",
+        reason=reason,
     )
 
 
@@ -602,6 +668,8 @@ async def _forward_non_streaming(
     request_id: str,
     security_headers: dict[str, str],
     pii_masker: StreamingPIIMasker | None,
+    tool_guard: ToolCallGuard | None,
+    user_intent: str,
     input_pii: PIIMaskResult | None,
     request: Request,
     background_tasks: BackgroundTasks,
@@ -676,30 +744,60 @@ async def _forward_non_streaming(
     media_type = upstream_resp.headers.get("content-type", "application/json")
     content_bytes = upstream_resp.content
     output_pii: PIIMaskResult | None = None
+    tool_result: ToolGuardResult | None = None
     egress_start = time.perf_counter()
 
-    # Phase 4 (Egress - Non-Streaming): Regex + optional Presidio NER redaction
-    if pii_masker is not None and 200 <= upstream_resp.status_code < 300:
+    # Phase 8 (Egress Tool Guard) & Phase 4 (Egress PII) on 2xx JSON responses
+    if (pii_masker is not None or tool_guard is not None) and 200 <= upstream_resp.status_code < 300:
         try:
             resp_json = upstream_resp.json()
         except ValueError:
             resp_json = None
 
         if isinstance(resp_json, dict):
-            sanitized_json, output_pii = await pii_masker.amask_response_payload(
-                resp_json,
-                use_presidio=True,
-            )
-            request.state.pii_output_result = output_pii
-            if output_pii.redacted_count > 0:
-                content_bytes = json.dumps(sanitized_json, ensure_ascii=False).encode("utf-8")
-                media_type = "application/json"
-                logger.info(
-                    "Redacted %d output PII span(s) on request %s (rules=%s)",
-                    output_pii.redacted_count,
-                    request_id,
-                    output_pii.matched_rule_ids,
+            modified = False
+            working_json = resp_json
+
+            if tool_guard is not None:
+                working_json, tool_result = await tool_guard.aguard_response_payload(
+                    working_json,
+                    user_intent=user_intent,
                 )
+                request.state.tool_guard_result = tool_result
+                if tool_result.blocked:
+                    modified = True
+                    logger.warning(
+                        "Circuit-broke %d tool call(s) on request %s (rules=%s, risk=%s)",
+                        tool_result.tool_calls_blocked,
+                        request_id,
+                        tool_result.matched_rule_ids,
+                        tool_result.risk_level,
+                    )
+                elif tool_result.action == "log":
+                    logger.warning(
+                        "ToolGuard audit alert on request %s (rules=%s)",
+                        request_id,
+                        tool_result.matched_rule_ids,
+                    )
+
+            if pii_masker is not None:
+                working_json, output_pii = await pii_masker.amask_response_payload(
+                    working_json,
+                    use_presidio=True,
+                )
+                request.state.pii_output_result = output_pii
+                if output_pii.redacted_count > 0:
+                    modified = True
+                    logger.info(
+                        "Redacted %d output PII span(s) on request %s (rules=%s)",
+                        output_pii.redacted_count,
+                        request_id,
+                        output_pii.matched_rule_ids,
+                    )
+
+            if modified:
+                content_bytes = json.dumps(working_json, ensure_ascii=False).encode("utf-8")
+                media_type = "application/json"
 
     egress_overhead_ms = (time.perf_counter() - egress_start) * 1000.0
     total_overhead_ms = pre_forward_overhead_ms + egress_overhead_ms
@@ -719,6 +817,10 @@ async def _forward_non_streaming(
             is_stream=False,
             overhead_ms=total_overhead_ms,
             estimated_tokens=estimated_tokens,
+            tool_blocked=tool_result.blocked if tool_result is not None else False,
+            tool_rules=tool_result.matched_rule_ids if tool_result is not None else None,
+            tool_risk=tool_result.risk_level if tool_result is not None else "none",
+            tool_reason=tool_result.reason if tool_result is not None else "",
         ),
     )
 
@@ -727,6 +829,7 @@ async def _forward_non_streaming(
         "X-Gateway-Mode": "non-stream",
         **security_headers,
         **_pii_headers(input_pii, output_pii),
+        **_tool_guard_headers(tool_result),
     }
     return Response(
         content=content_bytes,
@@ -746,6 +849,8 @@ async def _forward_streaming(
     request_id: str,
     security_headers: dict[str, str],
     pii_masker: StreamingPIIMasker | None,
+    tool_guard: ToolCallGuard | None,
+    user_intent: str,
     background_tasks: BackgroundTasks,
     audit_db: AuditDatabase | None,
     client_id: str,
@@ -855,6 +960,9 @@ async def _forward_streaming(
         )
 
     sse_session = pii_masker.create_sse_session() if pii_masker is not None else None
+    tool_session = (
+        tool_guard.create_sse_session(user_intent=user_intent) if tool_guard is not None else None
+    )
 
     if audit_db is not None:
 
@@ -871,13 +979,22 @@ async def _forward_streaming(
                 is_stream=True,
                 overhead_ms=pre_forward_overhead_ms,
                 estimated_tokens=estimated_tokens,
+                tool_blocked=tool_session.blocked if tool_session is not None else False,
+                tool_rules=tool_session.matched_rule_ids if tool_session is not None else None,
+                tool_risk=tool_session.risk_level if tool_session is not None else "none",
+                tool_reason=tool_session.reason if tool_session is not None else "",
             )
             await audit_db.safe_write_record(record)
 
         background_tasks.add_task(_persist_stream_audit)
 
     return StreamingResponse(
-        _sse_line_stream(upstream_resp, sse_session=sse_session, request_id=request_id),
+        _sse_line_stream(
+            upstream_resp,
+            sse_session=sse_session,
+            tool_session=tool_session,
+            request_id=request_id,
+        ),
         status_code=upstream_resp.status_code,
         media_type="text/event-stream",
         headers={

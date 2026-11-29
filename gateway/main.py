@@ -19,6 +19,7 @@ from guard_core.detector import EmbeddingBackend, PromptInjectionDetector
 from guard_core.pii_masker import PresidioBackend, StreamingPIIMasker
 from guard_core.rate_limiter import RateLimiter
 from guard_core.rule_loader import RuleLoader
+from guard_core.tool_guard import ToolCallGuard
 
 
 def _resolve_package_version() -> str:
@@ -66,6 +67,7 @@ def create_app(
     presidio_backend: PresidioBackend | None = None,
     rate_limiter: RateLimiter | None = None,
     audit_db: AuditDatabase | None = None,
+    tool_guard: ToolCallGuard | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI gateway application.
 
@@ -107,6 +109,19 @@ def create_app(
             )
         else:
             app.state.pii_masker = None
+
+        if tool_guard is not None:
+            app.state.tool_guard = tool_guard
+        elif cfg.enable_tool_guard:
+            app.state.tool_guard = ToolCallGuard(
+                rule_loader=loader,
+                embedding_backend=embedding_backend,
+                enable_semantic_alignment=bool(
+                    cfg.enable_semantic_detection and embedding_backend is not None
+                ),
+            )
+        else:
+            app.state.tool_guard = None
 
         if rate_limiter is not None:
             app.state.rate_limiter = rate_limiter
@@ -184,6 +199,7 @@ def create_app(
         loader: RuleLoader | None = getattr(app.state, "rule_loader", None)
         active_detector: PromptInjectionDetector | None = getattr(app.state, "detector", None)
         active_masker: StreamingPIIMasker | None = getattr(app.state, "pii_masker", None)
+        active_tool_guard: ToolCallGuard | None = getattr(app.state, "tool_guard", None)
         active_limiter: RateLimiter | None = getattr(app.state, "rate_limiter", None)
         active_audit: AuditDatabase | None = getattr(app.state, "audit_db", None)
         ruleset = loader.ruleset if loader is not None else None
@@ -198,6 +214,7 @@ def create_app(
                 active_detector.semantic_enabled if active_detector is not None else False
             ),
             "pii_masking_enabled": active_masker is not None,
+            "tool_guard_enabled": active_tool_guard is not None,
             "presidio_enabled": (
                 active_masker.presidio_enabled if active_masker is not None else False
             ),

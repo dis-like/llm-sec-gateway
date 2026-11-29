@@ -26,6 +26,7 @@ class GatewaySettings(BaseSettings):
     embedding_model_name: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 
     enable_pii_masking: bool = True
+    enable_tool_guard: bool = True
     enable_presidio: bool = False
     pii_stream_window_chunks: int = 4
     pii_presidio_entities: str = "PERSON,ORGANIZATION"

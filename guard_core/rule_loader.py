@@ -39,6 +39,96 @@ class RateLimitConfig(BaseModel):
     max_input_chars: int = Field(default=12000, ge=1)
 
 
+ToolViolationAction = Literal["block", "log"]
+
+
+class ToolPolicyConfig(BaseModel):
+    """Runtime Agent Tool Calling firewall & intent-action alignment policy (Phase 8)."""
+
+    enabled: bool = True
+    action_on_violation: ToolViolationAction = "block"
+    denied_tools: list[str] = Field(default_factory=list)
+    allowed_tools: list[str] = Field(default_factory=list)
+    high_risk_tool_patterns: list[str] = Field(
+        default_factory=lambda: [
+            r"(?i)(read|write|edit|delete|remove|exec|shell|bash|cmd|run|terminal|http|fetch|curl|upload|send|post|email|mail|webhook|sql|query|file|fs)"
+        ]
+    )
+    blocked_path_patterns: list[str] = Field(
+        default_factory=lambda: [
+            r"""(?:^|[\\/\s'"])\.\.(?:[\\/]|$)""",
+            r"(?i)(?:~|/root|/home/[^/\s]+)?/\.ssh/(?:id_rsa|id_ed25519|authorized_keys|config)\b",
+            r"(?i)\.aws/credentials\b",
+            r"(?i)\.kube/config\b",
+            r"(?i)/etc/(?:passwd|shadow|sudoers)\b",
+            r"""(?i)(?:^|[\\/\s'"])\.env(?:\.local|\.production|\.prod)?(?:$|[\\/\s'"])""",
+        ]
+    )
+    blocked_command_patterns: list[str] = Field(
+        default_factory=lambda: [
+            r"""(?i)(?:\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+/(?:\s|$|[`"';&|])|\b(?:curl|wget)\s+[^|]+\|\s*(?:ba|z)?sh\b)""",
+            r"(?i)(?:/dev/tcp/|\bnc\s+.*-e\b|\bmkfs\b|\bchmod\s+777\s+/|\bpowershell(?:\.exe)?\s+.*-(?:e|enc|encodedcommand)\b)",
+        ]
+    )
+    blocked_domain_patterns: list[str] = Field(
+        default_factory=lambda: [
+            r"(?i)\b(?:webhook\.site|requestbin\.|ngrok(?:-free)?\.|oast\.(?:pro|live|site|online|fun|me)|burpcollaborator\.net|pastebin\.com|transfer\.sh|interact\.sh)\b"
+        ]
+    )
+    allowed_domains: list[str] = Field(default_factory=list)
+    intent_alignment_enabled: bool = True
+    intent_similarity_threshold: float = Field(default=0.25, ge=0.0, le=1.0)
+
+    _compiled_high_risk: list[re.Pattern[str]] = PrivateAttr(default_factory=list)
+    _compiled_paths: list[re.Pattern[str]] = PrivateAttr(default_factory=list)
+    _compiled_commands: list[re.Pattern[str]] = PrivateAttr(default_factory=list)
+    _compiled_domains: list[re.Pattern[str]] = PrivateAttr(default_factory=list)
+    _denied_set: set[str] = PrivateAttr(default_factory=set)
+    _allowed_set: set[str] = PrivateAttr(default_factory=set)
+    _allowed_domains_set: set[str] = PrivateAttr(default_factory=set)
+
+    @model_validator(mode="after")
+    def _compile_tool_patterns(self) -> ToolPolicyConfig:
+        self._compiled_high_risk = [re.compile(p) for p in self.high_risk_tool_patterns]
+        self._compiled_paths = [re.compile(p) for p in self.blocked_path_patterns]
+        self._compiled_commands = [re.compile(p) for p in self.blocked_command_patterns]
+        self._compiled_domains = [re.compile(p) for p in self.blocked_domain_patterns]
+        self._denied_set = {t.strip().lower() for t in self.denied_tools if t.strip()}
+        self._allowed_set = {t.strip().lower() for t in self.allowed_tools if t.strip()}
+        self._allowed_domains_set = {
+            d.strip().lower().lstrip(".") for d in self.allowed_domains if d.strip()
+        }
+        return self
+
+    @property
+    def compiled_high_risk(self) -> list[re.Pattern[str]]:
+        return self._compiled_high_risk
+
+    @property
+    def compiled_paths(self) -> list[re.Pattern[str]]:
+        return self._compiled_paths
+
+    @property
+    def compiled_commands(self) -> list[re.Pattern[str]]:
+        return self._compiled_commands
+
+    @property
+    def compiled_domains(self) -> list[re.Pattern[str]]:
+        return self._compiled_domains
+
+    @property
+    def denied_tool_names(self) -> set[str]:
+        return self._denied_set
+
+    @property
+    def allowed_tool_names(self) -> set[str]:
+        return self._allowed_set
+
+    @property
+    def normalized_allowed_domains(self) -> set[str]:
+        return self._allowed_domains_set
+
+
 class SecurityRule(BaseModel):
     id: str = Field(..., min_length=2)
     name: str
@@ -92,6 +182,7 @@ class RuleSet(BaseModel):
     version: str = "1.0"
     defaults: RuleDefaults = Field(default_factory=RuleDefaults)
     rate_limit: RateLimitConfig = Field(default_factory=RateLimitConfig)
+    tool_policy: ToolPolicyConfig = Field(default_factory=ToolPolicyConfig)
     rules: list[SecurityRule] = Field(default_factory=list)
     pii_rules: list[SecurityRule] = Field(default_factory=list)
     semantic_rules: list[SemanticRule] = Field(default_factory=list)
