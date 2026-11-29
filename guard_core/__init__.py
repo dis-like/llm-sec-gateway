@@ -26,7 +26,20 @@ from guard_core.rate_limiter import (
     extract_client_id,
     fingerprint_api_key,
 )
-from guard_core.rule_loader import RuleLoader, RuleSet, SecurityRule, SemanticRule
+from guard_core.rule_loader import (
+    RuleLoader,
+    RuleSet,
+    SecurityRule,
+    SemanticRule,
+    ToolPolicyConfig,
+)
+from guard_core.tool_guard import (
+    SSEStreamToolGuardSession,
+    ToolCallGuard,
+    ToolCallViolation,
+    ToolGuardResult,
+    extract_user_intent,
+)
 
 __all__ = [
     "DetectionResult",
@@ -42,15 +55,21 @@ __all__ = [
     "RuleLoader",
     "RuleSet",
     "SSEStreamPIISession",
+    "SSEStreamToolGuardSession",
     "SecurityRule",
     "SemanticRule",
     "SentenceTransformerBackend",
     "StreamingPIIMasker",
     "TextStreamPIISession",
+    "ToolCallGuard",
+    "ToolCallViolation",
+    "ToolGuardResult",
+    "ToolPolicyConfig",
     "calculate_payload_input_chars",
     "deobfuscate_text",
     "extract_client_id",
     "extract_inspectable_texts",
+    "extract_user_intent",
     "fingerprint_api_key",
     "is_valid_cn_id",
 ]
