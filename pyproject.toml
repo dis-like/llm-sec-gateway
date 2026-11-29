@@ -40,10 +40,11 @@ dev = [
 [project.scripts]
 llm-sec-eval = "benchmark.run_eval:main"
 llm-sec-mcp-scan = "mcp_scanner.scanner:main"
+llm-sec-mcp-proxy = "mcp_proxy.proxy:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["gateway*", "guard_core*", "mcp_scanner*", "benchmark*"]
+include = ["gateway*", "guard_core*", "mcp_scanner*", "mcp_proxy*", "benchmark*"]
 
 [tool.setuptools.package-data]
 benchmark = ["datasets/*.jsonl", "datasets/*.md"]

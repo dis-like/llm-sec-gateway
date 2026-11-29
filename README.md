@@ -92,7 +92,7 @@ llm-sec-gateway/
 
 - [x] **阶段八（v2.0-M1）**：Agent 工具调用熔断与“意图—行为一致性”校验（非流式 & SSE 流式 `delta.tool_calls` 缓冲拼装与原子熔断）
 - [x] **阶段九（v2.0-M2）**：多轮渐进式越狱（Crescendo）与跨轮拼接检测 + RAG 间接注入精准净化（Spotlighting / `sanitize`）
-- [ ] **阶段十（v2.0-M3）**：MCP 运行时透明安全代理（`mcp_proxy`）与防 Rug Pull 工具指纹锁定
+- [x] **阶段十（v2.0-M3）**：MCP 运行时透明安全代理（`mcp_proxy`）与防 Rug Pull 工具指纹锁定
 - [ ] **阶段十一（v2.0-M4）**：Coding Agent 本地安全审计 Hook（Claude Code / Cursor `PreToolUse` 一键挂载）
 - [ ] **阶段十二（v2.0-M5）**：ONNX Runtime INT8 语义推理加速 + Stage 4 灰区复核（LLM-as-a-Judge）
 - [ ] **阶段十三（v2.0-M6）**：Prometheus `/metrics` + 内置零构建安全控制台 `/dashboard` 与 v2.0 300 样本基准封版
