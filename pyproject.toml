@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llm-sec-gateway"
-version = "2.0.1"
+version = "2.1.0"
 description = "An OpenAI-compatible LLM & Agent Runtime Security Gateway with 4-stage prompt injection defense, streaming PII redaction, Agent tool-call circuit breaking, multi-turn Crescendo & RAG sanitization, MCP runtime proxy, Coding Agent hooks, and observability."
 readme = "README.md"
 license = "MIT"
@@ -53,7 +53,7 @@ where = ["."]
 include = ["gateway*", "guard_core*", "mcp_scanner*", "mcp_proxy*", "agent_hooks*", "benchmark*"]
 
 [tool.setuptools.package-data]
-benchmark = ["datasets/*.jsonl", "datasets/*.md"]
+benchmark = ["datasets/*.jsonl", "datasets/*.md", "datasets/external/*.jsonl"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

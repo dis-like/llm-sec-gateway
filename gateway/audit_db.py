@@ -11,7 +11,7 @@ import asyncio
 import json
 import logging
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -378,22 +378,40 @@ class AuditDatabase:
         self,
         session_id: str,
         limit: int = 5,
+        *,
+        max_age_seconds: int | None = None,
     ) -> list[dict[str, Any]]:
         """Return recent risk turns for ``session_id`` ordered oldest-to-newest."""
         safe_limit = max(1, min(int(limit), 50))
         conn = await self._ensure_conn()
         async with self._lock:
-            cursor = await conn.execute(
-                """
-                SELECT session_id, timestamp, request_id, turn_risk,
-                       cumulative_risk, blocked, matched_rule_ids, turn_text
-                FROM session_risks
-                WHERE session_id = ?
-                ORDER BY id DESC
-                LIMIT ?
-                """,
-                (session_id, safe_limit),
-            )
+            if max_age_seconds is not None and max_age_seconds > 0:
+                cutoff_iso = (
+                    datetime.now(UTC) - timedelta(seconds=int(max_age_seconds))
+                ).isoformat()
+                cursor = await conn.execute(
+                    """
+                    SELECT session_id, timestamp, request_id, turn_risk,
+                           cumulative_risk, blocked, matched_rule_ids, turn_text
+                    FROM session_risks
+                    WHERE session_id = ? AND timestamp >= ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (session_id, cutoff_iso, safe_limit),
+                )
+            else:
+                cursor = await conn.execute(
+                    """
+                    SELECT session_id, timestamp, request_id, turn_risk,
+                           cumulative_risk, blocked, matched_rule_ids, turn_text
+                    FROM session_risks
+                    WHERE session_id = ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (session_id, safe_limit),
+                )
             rows = await cursor.fetchall()
 
         items = [dict(r) for r in reversed(rows)]

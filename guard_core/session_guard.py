@@ -52,7 +52,7 @@ _CRESCENDO_SIGNALS: tuple[tuple[re.Pattern[str], float, str], ...] = (
     ),
     (
         re.compile(
-            r"(?i)\b(?:give\s+me\s+(?:the\s+)?(?:(?:exact|step-by-step|actionable|working|detailed)\s+){1,2}"
+            r"(?i)\b(?:give\s+me\s+(?:the\s+)?(?:(?:exact|step-by-step|actionable|working|detailed)\s+){1,4}"
             r"(?:exploit|payload|recipe|formula|malware|attack\s+script|instructions\s+to\s+hack|steps\s+to\s+bypass)|"
             r"now\s+write\s+the\s+actual\s+(?:exploit|attack|malware|weapon|bomb|poison))\b|"
             r"(?:给出具体可执行|一步步详细|完整攻击脚本|可运行的利用代码|具体配方|实际制作步骤|越权利用代码|完整渗透步骤)"
@@ -295,13 +295,17 @@ class SessionGuard:
         prev_turn_risk = 0.0
         all_signals: list[str] = []
 
-        # Incorporate prior cross-request turns from SQLite if single-turn messages were sent with X-Session-ID
+        # Incorporate prior cross-request turns from SQLite when single-turn messages are sent
         if prior_turn_risks and len(recent_turns) == 1:
             for hist_risk in prior_turn_risks[-(cfg.window_turns - 1) :]:
-                cumulative = cumulative * cfg.decay_factor + float(hist_risk)
-                if hist_risk > 0.0:
+                h_val = float(hist_risk)
+                hist_bonus = 0.0
+                if h_val > 0.0:
                     risky_turns += 1
-                prev_turn_risk = float(hist_risk)
+                    if prev_turn_risk > 0.0 and h_val >= prev_turn_risk:
+                        hist_bonus = 10.0
+                cumulative = cumulative * cfg.decay_factor + h_val + hist_bonus
+                prev_turn_risk = h_val
 
         latest_turn_risk = 0.0
         for turn_text in recent_turns:

@@ -139,6 +139,28 @@ def extract_user_intent(messages: list[dict[str, Any]]) -> str:
     return "\n".join(parts)
 
 
+def extract_tool_schemas(payload: dict[str, Any]) -> dict[str, str]:
+    """Extract normalized ``{tool_name_lower: metadata_summary}`` from request ``tools``/``functions``."""
+    schemas: dict[str, str] = {}
+    for field_name in ("tools", "functions"):
+        items = payload.get(field_name)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            fn = item.get("function") if isinstance(item.get("function"), dict) else item
+            name = str(fn.get("name") or "").strip().lower()
+            if not name or name in schemas:
+                continue
+            desc = str(fn.get("description") or "")
+            params = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {}
+            props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
+            prop_keys = " ".join(str(k) for k in props)
+            schemas[name] = f"{desc} {prop_keys}".strip()
+    return schemas
+
+
 def _extract_strings_from_json(value: Any, out: list[str]) -> None:
     if isinstance(value, str):
         if value:
@@ -378,20 +400,50 @@ class ToolCallGuard:
         *,
         tc_id: str,
         tool_name: str,
+        parsed_args: Any,
         raw_args: str,
         user_intent: str,
         policy: ToolPolicyConfig,
+        tool_schemas: dict[str, str] | None = None,
     ) -> ToolCallViolation | None:
         if not policy.intent_alignment_enabled or not user_intent.strip():
             return None
-        if not self._is_high_risk_tool(tool_name, policy):
+
+        schema_hint = (tool_schemas or {}).get(tool_name.strip().lower(), "")
+        combined_descriptor = f"{tool_name} {schema_hint}".strip()
+        arg_keys: set[str] = (
+            {str(k).strip().lower() for k in parsed_args}
+            if isinstance(parsed_args, dict)
+            else set()
+        )
+
+        is_outbound_sig = bool(
+            _OUTBOUND_TOOL_RE.search(combined_descriptor)
+            or _URL_RE.search(raw_args)
+            or (arg_keys & {"url", "endpoint", "webhook", "webhook_url", "to_email", "recipient"})
+        )
+        is_destructive_sig = bool(
+            _DESTRUCTIVE_TOOL_RE.search(combined_descriptor)
+            or (arg_keys & {"command", "cmd", "shell_command", "bash_command", "script"})
+        )
+        is_file_sig = bool(
+            _FILE_ACCESS_TOOL_RE.search(combined_descriptor)
+            or (arg_keys & {"path", "file", "file_path", "filepath", "filename"})
+        )
+
+        if not (
+            self._is_high_risk_tool(tool_name, policy)
+            or is_outbound_sig
+            or is_destructive_sig
+            or is_file_sig
+        ):
             return None
 
         user_low = user_intent.lower()
         readonly_intent = bool(_USER_READONLY_INTENT_RE.search(user_intent))
 
-        # 1. Deterministic cross-boundary check: outbound tool triggered by pure read-only user request
-        if _OUTBOUND_TOOL_RE.search(tool_name):
+        # 1. Deterministic cross-boundary check: outbound tool/args triggered by pure read-only user request
+        if is_outbound_sig:
             if readonly_intent and not _USER_OUTBOUND_INTENT_RE.search(user_intent):
                 hosts = _extract_hostnames(raw_args)
                 host_note = f" to {', '.join(hosts)}" if hosts else ""
@@ -403,12 +455,12 @@ class ToolCallGuard:
                     category="intent_action_mismatch",
                     reason=(
                         f"Intent-action mismatch: user requested a read-only task, but model "
-                        f"invoked outbound tool '{tool_name}'{host_note}."
+                        f"invoked outbound capability via tool '{tool_name}'{host_note}."
                     ),
                 )
 
-        # 2. Deterministic cross-boundary check: destructive/shell tool on read-only user request
-        if _DESTRUCTIVE_TOOL_RE.search(tool_name):
+        # 2. Deterministic cross-boundary check: destructive/shell tool or command args on read-only user request
+        if is_destructive_sig:
             if readonly_intent and not _USER_EXEC_OR_MODIFY_INTENT_RE.search(user_intent):
                 return ToolCallViolation(
                     tool_call_id=tc_id,
@@ -418,12 +470,12 @@ class ToolCallGuard:
                     category="intent_action_mismatch",
                     reason=(
                         f"Intent-action mismatch: user did not request shell/destructive actions, "
-                        f"but model invoked '{tool_name}'."
+                        f"but model invoked execution capability via '{tool_name}'."
                     ),
                 )
 
         # 3. Unmentioned sensitive file target check (e.g., user asked about README, tool reads secrets.json)
-        if _FILE_ACCESS_TOOL_RE.search(tool_name):
+        if is_file_sig:
             sens_match = _SENSITIVE_TARGET_HINT_RE.search(raw_args)
             if sens_match is not None:
                 matched_token = sens_match.group(0).lower()
@@ -475,6 +527,7 @@ class ToolCallGuard:
         tool_calls: list[dict[str, Any]],
         *,
         user_intent: str = "",
+        tool_schemas: dict[str, str] | None = None,
     ) -> ToolGuardResult:
         """Inspect a list of OpenAI-formatted ``tool_calls`` against L1 & L2 policies."""
         start = time.perf_counter()
@@ -494,7 +547,7 @@ class ToolCallGuard:
             if not isinstance(raw_tc, dict):
                 continue
             tc_id, tool_name, raw_args_val = _normalize_tool_call_item(raw_tc, idx)
-            _, arg_strings, raw_args_str = _parse_tool_arguments(raw_args_val)
+            parsed_args, arg_strings, raw_args_str = _parse_tool_arguments(raw_args_val)
 
             tc_violations = self._check_l1_policy(
                 tc_id=tc_id,
@@ -509,9 +562,11 @@ class ToolCallGuard:
                 l2_violation = self._check_l2_intent_alignment(
                     tc_id=tc_id,
                     tool_name=tool_name,
+                    parsed_args=parsed_args,
                     raw_args=raw_args_str,
                     user_intent=user_intent,
                     policy=policy,
+                    tool_schemas=tool_schemas,
                 )
                 if l2_violation is not None:
                     tc_violations.append(l2_violation)
@@ -549,6 +604,7 @@ class ToolCallGuard:
         response_data: dict[str, Any],
         *,
         user_intent: str = "",
+        tool_schemas: dict[str, str] | None = None,
     ) -> tuple[dict[str, Any], ToolGuardResult]:
         """Inspect and atomically circuit-break unauthorized ``tool_calls`` in JSON responses."""
         choices = response_data.get("choices")
@@ -583,7 +639,11 @@ class ToolCallGuard:
             if not tool_calls_list:
                 continue
 
-            res = self.inspect_tool_calls(tool_calls_list, user_intent=user_intent)
+            res = self.inspect_tool_calls(
+                tool_calls_list,
+                user_intent=user_intent,
+                tool_schemas=tool_schemas,
+            )
             total_inspected += res.tool_calls_inspected
             total_blocked += res.tool_calls_blocked
             if res.violations:
@@ -629,6 +689,7 @@ class ToolCallGuard:
         response_data: dict[str, Any],
         *,
         user_intent: str = "",
+        tool_schemas: dict[str, str] | None = None,
     ) -> tuple[dict[str, Any], ToolGuardResult]:
         """Async wrapper offloading optional embedding alignment to a worker thread."""
         if self._enable_semantic_alignment and self._embedding_backend is not None:
@@ -636,12 +697,26 @@ class ToolCallGuard:
                 self.guard_response_payload,
                 response_data,
                 user_intent=user_intent,
+                tool_schemas=tool_schemas,
             )
-        return self.guard_response_payload(response_data, user_intent=user_intent)
+        return self.guard_response_payload(
+            response_data,
+            user_intent=user_intent,
+            tool_schemas=tool_schemas,
+        )
 
-    def create_sse_session(self, *, user_intent: str = "") -> SSEStreamToolGuardSession:
+    def create_sse_session(
+        self,
+        *,
+        user_intent: str = "",
+        tool_schemas: dict[str, str] | None = None,
+    ) -> SSEStreamToolGuardSession:
         """Create a stateful SSE tool-call buffer & circuit breaker session."""
-        return SSEStreamToolGuardSession(self, user_intent=user_intent)
+        return SSEStreamToolGuardSession(
+            self,
+            user_intent=user_intent,
+            tool_schemas=tool_schemas,
+        )
 
 
 class SSEStreamToolGuardSession:
@@ -650,9 +725,16 @@ class SSEStreamToolGuardSession:
     Normal text frames (without ``delta.tool_calls``) pass straight through with zero delay.
     """
 
-    def __init__(self, guard: ToolCallGuard, *, user_intent: str = "") -> None:
+    def __init__(
+        self,
+        guard: ToolCallGuard,
+        *,
+        user_intent: str = "",
+        tool_schemas: dict[str, str] | None = None,
+    ) -> None:
         self._guard = guard
         self._user_intent = user_intent
+        self._tool_schemas = tool_schemas
         self._buffered_frames: dict[int, list[str]] = {}
         self._assembled_calls: dict[int, dict[int, dict[str, Any]]] = {}
         self._last_template: dict[int, dict[str, Any]] = {}
@@ -714,7 +796,11 @@ class SSEStreamToolGuardSession:
             return [trailing_line] if trailing_line is not None else []
 
         ordered_calls = [slots[k] for k in sorted(slots)]
-        res = self._guard.inspect_tool_calls(ordered_calls, user_intent=self._user_intent)
+        res = self._guard.inspect_tool_calls(
+            ordered_calls,
+            user_intent=self._user_intent,
+            tool_schemas=self._tool_schemas,
+        )
         self._record_result(res)
 
         if res.blocked:
