@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
-DASHBOARD_HTML = """<!DOCTYPE html>
+
+def render_dashboard_html(nonce: str = "") -> str:
+    """Render the zero-build Security Console HTML with optional per-request CSP nonce."""
+    nonce_attr = f' nonce="{nonce}"' if nonce else ""
+    return _DASHBOARD_TEMPLATE.replace("__CSP_NONCE__", nonce_attr)
+
+
+_DASHBOARD_TEMPLATE = """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>LLM Security Gateway Console</title>
-<style>
+<style__CSP_NONCE__>
   :root {
     --bg: #0b1020; --panel: #131b31; --panel-2: #1a2442; --border: #263459;
     --text: #e6ecff; --muted: #8fa1cc; --accent: #38bdf8;
@@ -133,7 +140,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </div>
   </div>
 </main>
-<script>
+<script__CSP_NONCE__>
 function esc(val) {
   return String(val ?? "")
     .replace(/&/g, "&amp;")
@@ -249,3 +256,5 @@ refreshAll();
 </body>
 </html>
 """
+
+DASHBOARD_HTML = render_dashboard_html("")

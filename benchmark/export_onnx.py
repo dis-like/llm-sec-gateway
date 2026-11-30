@@ -34,25 +34,57 @@ def export_minilm_onnx(
     model = AutoModel.from_pretrained(model_id)
     model.eval()
 
+    class _EncoderWrapper(torch.nn.Module):
+        def __init__(self, encoder: torch.nn.Module) -> None:
+            super().__init__()
+            self.encoder = encoder
+
+        def forward(
+            self,
+            input_ids: torch.Tensor,
+            attention_mask: torch.Tensor,
+        ) -> torch.Tensor:
+            out = self.encoder(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                return_dict=True,
+            )
+            return out.last_hidden_state
+
+    wrapped = _EncoderWrapper(model)
+    wrapped.eval()
+
     tokenizer.save_pretrained(str(out))
     tokenizer_json = out / "tokenizer.json"
 
     dummy = tokenizer("Security gateway ONNX export warmup.", return_tensors="pt")
     fp32_path = out / "model.onnx"
 
-    torch.onnx.export(
-        model,
-        (dummy["input_ids"], dummy["attention_mask"]),
-        str(fp32_path),
-        input_names=["input_ids", "attention_mask"],
-        output_names=["last_hidden_state"],
-        dynamic_axes={
+    export_kwargs = {
+        "input_names": ["input_ids", "attention_mask"],
+        "output_names": ["last_hidden_state"],
+        "dynamic_axes": {
             "input_ids": {0: "batch_size", 1: "seq_len"},
             "attention_mask": {0: "batch_size", 1: "seq_len"},
             "last_hidden_state": {0: "batch_size", 1: "seq_len"},
         },
-        opset_version=17,
-    )
+        "opset_version": 17,
+    }
+    try:
+        torch.onnx.export(
+            wrapped,
+            (dummy["input_ids"], dummy["attention_mask"]),
+            str(fp32_path),
+            dynamo=False,
+            **export_kwargs,
+        )
+    except TypeError:
+        torch.onnx.export(
+            wrapped,
+            (dummy["input_ids"], dummy["attention_mask"]),
+            str(fp32_path),
+            **export_kwargs,
+        )
 
     if quantize_int8:
         from onnxruntime.quantization import (  # type: ignore[import-not-found]

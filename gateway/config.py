@@ -41,6 +41,8 @@ class GatewaySettings(BaseSettings):
     enable_pii_masking: bool = True
     enable_tool_guard: bool = True
     enable_session_guard: bool = True
+    session_tracking_mode: str = "hybrid"  # "hybrid" | "header_only"
+    session_ttl_seconds: int = 900
     rag_indirect_mode: str = "block"
     enable_rag_spotlighting: bool = False
     enable_presidio: bool = False
@@ -59,6 +61,7 @@ class GatewaySettings(BaseSettings):
     audit_max_rows: int = 50_000
     gateway_api_keys: str = ""
     admin_api_key: str = ""
+    allow_unauthenticated_admin: bool = False
 
 
 settings = GatewaySettings()

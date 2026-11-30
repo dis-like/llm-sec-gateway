@@ -51,6 +51,7 @@ from guard_core.tool_guard import (
     ToolCallGuard,
     ToolCallViolation,
     ToolGuardResult,
+    extract_tool_schemas,
     extract_user_intent,
 )
 
@@ -92,6 +93,7 @@ __all__ = [
     "deobfuscate_text",
     "extract_client_id",
     "extract_inspectable_texts",
+    "extract_tool_schemas",
     "extract_user_intent",
     "extract_user_turns",
     "fingerprint_api_key",

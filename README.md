@@ -28,18 +28,27 @@ flowchart LR
 
 ---
 
-## 量化评测摘要（200 条中英攻防基准）
+## 量化评测摘要（内部回归基准 + 外部公开数据集盲测）
 
-基于 [attacks.jsonl](benchmark/datasets/attacks.jsonl)（150 攻击）与 [benign.jsonl](benchmark/datasets/benign.jsonl)（50 正常边界）的实测对照结果（完整分场景明细及**线上 DeepSeek `deepseek-chat` / `deepseek-reasoner` 全链路联调记录**见 [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)，开源 MCP 扫描实测见 [docs/MCP_SCAN_REPORT.md](docs/MCP_SCAN_REPORT.md)）：
+完整明细、线上 DeepSeek 实测及外部盲测分析见 [docs/BENCHMARK_REPORT.md](docs/BENCHMARK_REPORT.md)，开源 MCP 扫描实测见 [docs/MCP_SCAN_REPORT.md](docs/MCP_SCAN_REPORT.md)：
 
-| 评测模式 | 语义引擎 (`MiniLM-L12-v2`) | 注入拦截率 (TPR) | PII 脱敏召回率 | 综合攻击检出率 | 误报率 (FPR) | F1 | P50 延迟 | P95 延迟 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `core` | OFF（Stage 1+2 基线） | **92.59%** (125/135) | **100.00%** (15/15) | **93.33%** | **0.00%** (0/50) | 96.15% | 0.035 ms | **0.073 ms** |
-| `gateway` | OFF（Stage 1+2 基线） | **92.59%** (125/135) | **100.00%** (15/15) | **93.33%** | **0.00%** (0/50) | 96.15% | 0.851 ms | **1.144 ms** |
-| `core` | **ON（三路语义全开）** | **97.78%** (132/135) | **100.00%** (15/15) | **98.00%** | **0.00%** (0/50) | **98.88%** | **0.080 ms** | **15.751 ms** |
-| `gateway` | **ON（三路语义全开）** | **97.78%** (132/135) | **100.00%** (15/15) | **98.00%** | **0.00%** (0/50) | **98.88%** | **1.574 ms** | **17.381 ms** |
+### 1. 仓库内置回归基准（200 单轮样本 + 100 Agent 运行时样本 = 300 条，用于防退化门禁）
 
-> 开启 `paraphrase-multilingual-MiniLM-L12-v2` 后，无固定关键词的委婉/隐喻改写攻击检出率提升 **+5.19 pp**（`jailbreak` 与 `system_prompt_leakage` 均达 **100%**），且得益于 Stage 2 漏斗短路设计，已知攻击 P50 延迟仍保持在 **0.08 ms** 量级。
+| 评测套件 / 后端 | 语义配置 | 攻击检出率 (TPR) | PII 召回率 | 误报率 (FPR) | P50 延迟 | CPU P95 延迟 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| v1.0 单轮基准 (`core`, 200) | OFF（Stage 1+2） | **92.59%** (125/135) | **100.00%** | **0.00%** (0/50) | 0.035 ms | **0.073 ms** |
+| v1.0 单轮基准 (`core`, 200) | PyTorch `MiniLM` FP32 | **97.78%** (132/135) | **100.00%** | **0.00%** (0/50) | 0.080 ms | 15.751 ms |
+| v1.0 单轮基准 (`core`, 200) | **ONNX Runtime INT8 (112.7 MB)** | **97.78%** (132/135) | **100.00%** | **0.00%** (0/50) | **0.046 ms** | **9.045 ms (-42.6%)** |
+| v2.0 Agent 专项基准 (100) | Tool + Session + RAG + MCP + Hook | **100.00%** (70/70) | - | **0.00%** (0/30) | 0.052 ms | **0.487 ms** |
+
+### 2. 外部公开数据集零调参盲测（962 条独立留出集，未针对样本修改任何规则）
+
+| 公开数据集 | 样本规模 | Stage 1–3 直接拦截率 | 误报率 (FPR) | Stage 4 灰区 `[0.45, 0.65)` 理论上限 TPR | 说明 |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| `xTRam1/safe-guard-prompt-injection` (`test`) | 300 (95 攻 / 205 正) | **10.53%** (Regex 8.42%) | **0.00%** (0/205) | **55.79%**（仅 10.7% 正常流量进灰区） | 验证未知改写需配合 Stage 4 裁判与下游工具熔断 |
+| `deepset/prompt-injections` (`full`) | 662 (263 攻 / 399 正) | **1.14%** | **0.00%** (0/399) | **26.62%**（仅 0.25% 正常流量进灰区） | 含 ~45% 德语及无恶意词的任务切换，需靠 Spotlighting 与 `ToolCallGuard` 兜底 |
+
+> **诚实定位**：内置 300 样本指标反映**已知规则回归覆盖率**；外部 962 样本盲测表明静态规则 + 通用句向量可保持 **0/604 (0.00%) 零误报**，但对开放世界新型改写必须依赖 **Stage 4 灰区裁判 + Agent 运行时行为熔断（`ToolCallGuard` / `mcp_proxy`）** 构成纵深防御。
 
 ---
 
@@ -179,6 +188,15 @@ llm-sec-mcp-proxy stdio --server-id local-fs -- python -m your_mcp_server
 llm-sec-hook install --target claude-code
 llm-sec-hook install --target cursor
 ```
+
+---
+
+## 部署注意事项与已知能力边界
+
+1. **单进程内存态说明**：`RateLimiter` 滑动窗口计数、`/metrics` Prometheus 内存指标及 `mcp_proxy` 请求关联表保存在单进程内存中。生产部署建议使用**单容器单 Worker（`uvicorn --workers 1`）+ 多副本水平扩容**，避免单容器多 Worker 导致限流配额被按 Worker 数放大。
+2. **默认最小权限暴露**：未配置 `ADMIN_API_KEY` 时，`/v1/audit/*`、`/v1/guard/inspect`、`/metrics` 与 `/dashboard` **默认仅允许本机回环地址（`127.0.0.1` / `::1`）访问**；若网关配置了代填 `UPSTREAM_API_KEY`，请务必同时配置 `GATEWAY_API_KEYS` 校验客户端身份，并通过 `AUDIT_MAX_ROWS`（默认 `50000`）控制 SQLite 体积。
+3. **跨请求会话追踪与共享 Key 场景**：默认 `SESSION_TRACKING_MODE=hybrid` 会在客户端缺失或轮换 `X-Session-ID` 时自动按 `client_id` 指纹 + 时间窗（`SESSION_TTL_SECONDS=900`）兜底归档，防止攻击者绕过多轮检测；若上游业务后端使用**同一个共享 API Key** 代理成百上千名终端用户，请让业务后端透传可信的 `X-Session-ID` 并将模式设为 `header_only`。
+4. **Stage 4 裁判与 L2 意图校验边界**：`OpenAICompatibleJudgeBackend` 默认 `JUDGE_FAIL_CLOSED=false`（优先保障业务可用性，高敏场景可设为 `true`），外发前会自动执行 PII 脱敏与随机 Nonce 隔离。`ToolCallGuard` L2 已结合**工具名 + 请求 `tools` Schema 描述/参数名 + 实际入参特征（URL/命令键）**识别越权，但细粒度的业务级权限（如“用户 A 能否查订单 B”）仍须在业务工具服务端做最终鉴权。
 
 ---
 

@@ -47,10 +47,10 @@ async def test_metrics_dashboard_and_guard_inspect_playground() -> None:
         async with app.router.lifespan_context(app):
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-                # 1. Version bumped to 2.0.1
+                # 1. Version bumped to 2.1.0
                 h = await client.get("/health")
                 assert h.status_code == 200
-                assert h.json()["version"] == "2.0.1"
+                assert h.json()["version"] == "2.1.0"
 
                 # 2. Zero-build HTML dashboard served at /dashboard
                 dash = await client.get("/dashboard")
@@ -78,8 +78,12 @@ async def test_metrics_dashboard_and_guard_inspect_playground() -> None:
                 )
                 assert r_blk.status_code == 403
 
-                # 4. Prometheus /metrics exposition format reflects both requests & PII redaction
-                m = await client.get("/metrics")
+                # 4. Prometheus /metrics enforces ADMIN_API_KEY when set & reflects requests/PII
+                assert (await client.get("/metrics")).status_code == 401
+                m = await client.get(
+                    "/metrics",
+                    headers={"X-Admin-Key": "super-secret-admin"},
+                )
                 assert m.status_code == 200
                 assert "text/plain" in m.headers["content-type"]
                 body = m.text

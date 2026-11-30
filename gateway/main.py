@@ -15,9 +15,9 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
 from gateway.audit_db import AuditDatabase
 from gateway.config import GatewaySettings, settings
-from gateway.dashboard import DASHBOARD_HTML
+from gateway.dashboard import render_dashboard_html
 from gateway.metrics import MetricsRegistry
-from gateway.proxy import PayloadTooLargeError, read_bounded_body
+from gateway.pipeline import PayloadTooLargeError, read_bounded_body
 from gateway.proxy import router as proxy_router
 from guard_core.detector import (
     EmbeddingBackend,
@@ -37,17 +37,40 @@ def _resolve_package_version() -> str:
     try:
         return importlib.metadata.version("llm-sec-gateway")
     except importlib.metadata.PackageNotFoundError:
-        return "2.0.1"
+        return "2.1.0"
 
 
-GATEWAY_VERSION = "2.0.1"
+GATEWAY_VERSION = "2.1.0"
+
+_LOOPBACK_HOSTS: frozenset[str] = frozenset(
+    {"127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1", "testclient"}
+)
+
+
+def _is_loopback_request(request: Request) -> bool:
+    host = (request.client.host if request.client else "").strip().lower()
+    return host in _LOOPBACK_HOSTS
 
 
 def _check_admin_auth(request: Request, cfg: GatewaySettings) -> JSONResponse | None:
-    """Enforce constant-time admin key check when ``ADMIN_API_KEY`` is configured."""
+    """Enforce admin auth (when ``ADMIN_API_KEY`` is set) or localhost-only default access."""
     expected = cfg.admin_api_key.strip()
     if not expected:
-        return None
+        if cfg.allow_unauthenticated_admin or _is_loopback_request(request):
+            return None
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
+            content={
+                "error": {
+                    "message": (
+                        "Forbidden: admin and observability endpoints are restricted to localhost "
+                        "until ADMIN_API_KEY is configured."
+                    ),
+                    "type": "permission_error",
+                    "code": "localhost_only",
+                }
+            },
+        )
 
     supplied = (request.headers.get("x-admin-key") or "").strip()
     if not supplied:
@@ -115,6 +138,23 @@ def create_app(
         )
         app.state.http_client = client
 
+        if pii_masker is not None:
+            app.state.pii_masker = pii_masker
+        elif cfg.enable_pii_masking:
+            entities = tuple(
+                e.strip() for e in cfg.pii_presidio_entities.split(",") if e.strip()
+            )
+            app.state.pii_masker = StreamingPIIMasker(
+                rule_loader=loader,
+                window_chunks=cfg.pii_stream_window_chunks,
+                enable_presidio=cfg.enable_presidio,
+                presidio_backend=presidio_backend,
+                presidio_entities=entities,
+                presidio_score_threshold=cfg.pii_presidio_score_threshold,
+            )
+        else:
+            app.state.pii_masker = None
+
         resolved_embedding_backend = embedding_backend
         if (
             resolved_embedding_backend is None
@@ -139,6 +179,7 @@ def create_app(
                     model=cfg.judge_model,
                     timeout_seconds=cfg.judge_timeout_seconds,
                     http_client=client,
+                    pii_masker=app.state.pii_masker,
                 )
 
         app.state.detector = detector or PromptInjectionDetector(
@@ -154,23 +195,6 @@ def create_app(
             judge_min_confidence=cfg.judge_min_confidence,
             judge_fail_closed=cfg.judge_fail_closed,
         )
-
-        if pii_masker is not None:
-            app.state.pii_masker = pii_masker
-        elif cfg.enable_pii_masking:
-            entities = tuple(
-                e.strip() for e in cfg.pii_presidio_entities.split(",") if e.strip()
-            )
-            app.state.pii_masker = StreamingPIIMasker(
-                rule_loader=loader,
-                window_chunks=cfg.pii_stream_window_chunks,
-                enable_presidio=cfg.enable_presidio,
-                presidio_backend=presidio_backend,
-                presidio_entities=entities,
-                presidio_score_threshold=cfg.pii_presidio_score_threshold,
-            )
-        else:
-            app.state.pii_masker = None
 
         if tool_guard is not None:
             app.state.tool_guard = tool_guard
@@ -336,8 +360,12 @@ def create_app(
             return {"enabled": False, "summary": {}}
         return {"enabled": True, "summary": await active_audit.get_summary()}
 
-    @app.get("/metrics", tags=["Observability"], response_class=PlainTextResponse)
-    async def prometheus_metrics() -> PlainTextResponse:
+    @app.get("/metrics", tags=["Observability"], response_model=None)
+    async def prometheus_metrics(request: Request) -> Response:
+        auth_err = _check_admin_auth(request, cfg)
+        if auth_err is not None:
+            return auth_err
+
         registry: MetricsRegistry | None = getattr(app.state, "metrics", None)
         if registry is None:
             registry = MetricsRegistry()
@@ -347,14 +375,31 @@ def create_app(
             media_type="text/plain; version=0.0.4; charset=utf-8",
         )
 
-    @app.get("/dashboard", tags=["Observability"], response_class=HTMLResponse)
-    async def security_dashboard() -> HTMLResponse:
+    @app.get("/dashboard", tags=["Observability"], response_model=None)
+    async def security_dashboard(request: Request) -> Response:
+        if not cfg.admin_api_key.strip() and not cfg.allow_unauthenticated_admin:
+            if not _is_loopback_request(request):
+                return JSONResponse(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    content={
+                        "error": {
+                            "message": (
+                                "Forbidden: /dashboard is restricted to localhost until "
+                                "ADMIN_API_KEY is configured."
+                            ),
+                            "type": "permission_error",
+                            "code": "localhost_only",
+                        }
+                    },
+                )
+
+        nonce = secrets.token_urlsafe(16)
         return HTMLResponse(
-            content=DASHBOARD_HTML,
+            content=render_dashboard_html(nonce),
             headers={
                 "Content-Security-Policy": (
-                    "default-src 'self'; script-src 'self' 'unsafe-inline'; "
-                    "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+                    f"default-src 'self'; script-src 'nonce-{nonce}'; "
+                    f"style-src 'nonce-{nonce}'; img-src 'self' data:; "
                     "connect-src 'self'; object-src 'none'; base-uri 'none'; "
                     "frame-ancestors 'none'"
                 ),
@@ -463,11 +508,12 @@ def create_app(
         tool_info: dict[str, object] | None = None
         raw_tool_calls = body.get("tool_calls")
         if active_tool is not None and isinstance(raw_tool_calls, list) and raw_tool_calls:
-            from guard_core.tool_guard import extract_user_intent
+            from guard_core.tool_guard import extract_tool_schemas, extract_user_intent
 
             t_res = active_tool.inspect_tool_calls(
                 raw_tool_calls,
                 user_intent=extract_user_intent(messages),
+                tool_schemas=extract_tool_schemas(body),
             )
             tool_info = {
                 "blocked": t_res.blocked,
