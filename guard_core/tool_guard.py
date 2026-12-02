@@ -710,12 +710,16 @@ class ToolCallGuard:
         *,
         user_intent: str = "",
         tool_schemas: dict[str, str] | None = None,
+        taint_tracker: Any = None,
+        session_id: str = "",
     ) -> SSEStreamToolGuardSession:
         """Create a stateful SSE tool-call buffer & circuit breaker session."""
         return SSEStreamToolGuardSession(
             self,
             user_intent=user_intent,
             tool_schemas=tool_schemas,
+            taint_tracker=taint_tracker,
+            session_id=session_id,
         )
 
 
@@ -727,14 +731,18 @@ class SSEStreamToolGuardSession:
 
     def __init__(
         self,
-        guard: ToolCallGuard,
+        guard: ToolCallGuard | None,
         *,
         user_intent: str = "",
         tool_schemas: dict[str, str] | None = None,
+        taint_tracker: Any = None,
+        session_id: str = "",
     ) -> None:
         self._guard = guard
         self._user_intent = user_intent
         self._tool_schemas = tool_schemas
+        self._taint_tracker = taint_tracker
+        self._session_id = session_id
         self._buffered_frames: dict[int, list[str]] = {}
         self._assembled_calls: dict[int, dict[int, dict[str, Any]]] = {}
         self._last_template: dict[int, dict[str, Any]] = {}
@@ -743,6 +751,7 @@ class SSEStreamToolGuardSession:
         self.matched_rule_ids: list[str] = []
         self.risk_level: str = "none"
         self.reason: str = ""
+        self.taint_chain: list[str] = []
 
     def _record_result(self, res: ToolGuardResult) -> None:
         if res.blocked:
@@ -796,12 +805,37 @@ class SSEStreamToolGuardSession:
             return [trailing_line] if trailing_line is not None else []
 
         ordered_calls = [slots[k] for k in sorted(slots)]
-        res = self._guard.inspect_tool_calls(
-            ordered_calls,
-            user_intent=self._user_intent,
-            tool_schemas=self._tool_schemas,
+        res = (
+            self._guard.inspect_tool_calls(
+                ordered_calls,
+                user_intent=self._user_intent,
+                tool_schemas=self._tool_schemas,
+            )
+            if self._guard is not None
+            else ToolGuardResult(tool_calls_inspected=len(ordered_calls))
         )
         self._record_result(res)
+
+        if not res.blocked and self._taint_tracker is not None:
+            taint_dec = self._taint_tracker.evaluate_tool_calls(
+                self._session_id,
+                ordered_calls,
+                user_intent=self._user_intent,
+                tool_schemas=self._tool_schemas,
+            )
+            if taint_dec.blocked:
+                taint_res = ToolGuardResult(
+                    blocked=True,
+                    action=taint_dec.action,
+                    matched_rule_ids=list(taint_dec.matched_rule_ids),
+                    risk_level=taint_dec.risk_level,
+                    reason=taint_dec.reason,
+                    tool_calls_inspected=taint_dec.tool_calls_inspected,
+                    tool_calls_blocked=taint_dec.tool_calls_blocked,
+                )
+                self._record_result(taint_res)
+                self.taint_chain = list(taint_dec.taint_chain)
+                res = taint_res
 
         if res.blocked:
             template = self._last_template.get(choice_index, {"object": "chat.completion.chunk"})

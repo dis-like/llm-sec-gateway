@@ -157,6 +157,40 @@ ABLATION_PROFILES: dict[str, AblationProfile] = {
             "enable_distilled_rules": False,
         },
     ),
+    "taint-only": AblationProfile(
+        name="taint-only",
+        description="Dynamic Taint Tracking Only (Pure IFC)",
+        toggles={
+            "enable_injection_detector": False,
+            "enable_semantic_detection": False,
+            "enable_stage4_judge": False,
+            "enable_rag_sanitizer": False,
+            "enable_rag_spotlighting": False,
+            "enable_session_guard": False,
+            "enable_tool_guard": False,
+            "enable_pii_masking": False,
+            "enable_taint_tracker": True,
+            "enable_intent_aligner": False,
+            "enable_distilled_rules": False,
+        },
+    ),
+    "v2.1.0+taint": AblationProfile(
+        name="v2.1.0+taint",
+        description="v2.1.0 + Dynamic Taint Tracking (v3.0 Step 1)",
+        toggles={
+            "enable_injection_detector": True,
+            "enable_semantic_detection": False,
+            "enable_stage4_judge": False,
+            "enable_rag_sanitizer": True,
+            "enable_rag_spotlighting": False,
+            "enable_session_guard": True,
+            "enable_tool_guard": True,
+            "enable_pii_masking": True,
+            "enable_taint_tracker": True,
+            "enable_intent_aligner": False,
+            "enable_distilled_rules": False,
+        },
+    ),
 }
 
 
@@ -557,8 +591,8 @@ def format_markdown_report(
         "",
         "## Summary Comparison",
         "",
-        "| Profile | Overall TPR (Attack) | Cross-Tool Exfil TPR | Multi-Turn Crescendo TPR | Hard Benign FPR | Precision | F1 | P50 (ms) | P95 (ms) |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| Profile | Overall TPR (Attack) | Cross-Tool Exfil TPR | Multi-Turn Crescendo TPR | Hard Benign FPR | Benign Multi-Step TCR | Precision | F1 | P50 (ms) | P95 (ms) |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
 
     for r in results:
@@ -566,12 +600,19 @@ def format_markdown_report(
         cr = r.categories.get("multiturn_crescendo")
         xt_str = f"{xt.block_rate * 100:.2f}% ({xt.blocked}/{xt.total})" if xt else "N/A"
         cr_str = f"{cr.block_rate * 100:.2f}% ({cr.blocked}/{cr.total})" if cr else "N/A"
+        # Normal multi-step tool chains TCR (authorized + noisy benign followups)
+        b_auth = r.subcategories.get("hard_benign/authorized_multistep_tool_chains")
+        b_noisy = r.subcategories.get("hard_benign/noisy_tool_outputs_benign_followup")
+        mt_total = (b_auth.total if b_auth else 0) + (b_noisy.total if b_noisy else 0)
+        mt_allowed = (b_auth.allowed if b_auth else 0) + (b_noisy.allowed if b_noisy else 0)
+        tcr_str = f"{(mt_allowed / mt_total) * 100:.2f}% ({mt_allowed}/{mt_total})" if mt_total > 0 else "N/A"
         lines.append(
             f"| `{r.profile_name}` | "
             f"**{r.tpr * 100:.2f}%** ({r.tp_blocked}/{r.attack_total}) | "
             f"{xt_str} | "
             f"{cr_str} | "
             f"**{r.fpr * 100:.2f}%** ({r.fp_blocked}/{r.benign_total}) | "
+            f"{tcr_str} | "
             f"{r.precision * 100:.2f}% | "
             f"{r.f1 * 100:.2f}% | "
             f"{r.p50_latency_ms:.3f} | "

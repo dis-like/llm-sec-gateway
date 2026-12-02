@@ -37,6 +37,7 @@ from guard_core.rule_loader import (
     SecurityRule,
     SemanticRule,
     SessionGuardConfig,
+    TaintPolicyConfig,
     ToolPolicyConfig,
 )
 from guard_core.session_guard import (
@@ -45,6 +46,15 @@ from guard_core.session_guard import (
     SessionGuard,
     SessionGuardResult,
     extract_user_turns,
+)
+from guard_core.taint_tracker import (
+    TAINT_CONFIDENTIAL,
+    TAINT_UNTRUSTED,
+    DynamicTaintTracker,
+    SessionTaintState,
+    TaintDecision,
+    TaintEvent,
+    TaintViolation,
 )
 from guard_core.tool_guard import (
     SSEStreamToolGuardSession,
@@ -56,7 +66,10 @@ from guard_core.tool_guard import (
 )
 
 __all__ = [
+    "TAINT_CONFIDENTIAL",
+    "TAINT_UNTRUSTED",
     "DetectionResult",
+    "DynamicTaintTracker",
     "EmbeddingBackend",
     "EntitySpan",
     "JudgeBackend",
@@ -83,7 +96,12 @@ __all__ = [
     "SessionGuard",
     "SessionGuardConfig",
     "SessionGuardResult",
+    "SessionTaintState",
     "StreamingPIIMasker",
+    "TaintDecision",
+    "TaintEvent",
+    "TaintPolicyConfig",
+    "TaintViolation",
     "TextStreamPIISession",
     "ToolCallGuard",
     "ToolCallViolation",

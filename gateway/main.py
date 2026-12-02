@@ -30,6 +30,7 @@ from guard_core.pii_masker import PresidioBackend, StreamingPIIMasker
 from guard_core.rate_limiter import RateLimiter
 from guard_core.rule_loader import RuleLoader
 from guard_core.session_guard import RagIndirectSanitizer, SessionGuard
+from guard_core.taint_tracker import DynamicTaintTracker
 from guard_core.tool_guard import ToolCallGuard
 
 
@@ -104,6 +105,7 @@ def create_app(
     tool_guard: ToolCallGuard | None = None,
     session_guard: SessionGuard | None = None,
     rag_sanitizer: RagIndirectSanitizer | None = None,
+    taint_tracker: DynamicTaintTracker | None = None,
     judge_backend: JudgeBackend | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI gateway application.
@@ -234,6 +236,13 @@ def create_app(
         else:
             app.state.rag_sanitizer = None
 
+        if taint_tracker is not None:
+            app.state.taint_tracker = taint_tracker
+        elif cfg.enable_taint_tracker:
+            app.state.taint_tracker = DynamicTaintTracker(rule_loader=loader)
+        else:
+            app.state.taint_tracker = None
+
         if rate_limiter is not None:
             app.state.rate_limiter = rate_limiter
         elif cfg.enable_rate_limit:
@@ -326,7 +335,7 @@ def create_app(
             "session_guard_enabled": active_session_guard is not None,
             "rag_sanitizer_enabled": active_rag_sanitizer is not None,
             "rag_indirect_mode": effective_rag_mode,
-            "taint_tracker_enabled": cfg.enable_taint_tracker,
+            "taint_tracker_enabled": getattr(app.state, "taint_tracker", None) is not None,
             "intent_aligner_enabled": cfg.enable_intent_aligner,
             "distilled_rules_enabled": cfg.enable_distilled_rules,
             "presidio_enabled": (

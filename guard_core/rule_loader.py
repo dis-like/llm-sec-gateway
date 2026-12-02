@@ -152,6 +152,165 @@ class RagGuardConfig(BaseModel):
     stripped_placeholder: str = "[INJECTION_STRIPPED]"
 
 
+TaintAction = Literal["block", "hitl_confirm", "log"]
+
+
+class TaintPolicyConfig(BaseModel):
+    """Cross-tool Dynamic Taint Tracking (IFC) policy configuration (v3.0 Step 1)."""
+
+    enabled: bool = True
+    session_ttl_seconds: int = Field(default=900, ge=10, le=86400)
+    max_sessions: int = Field(default=4096, ge=32, le=100_000)
+    untrusted_sink_action: TaintAction = "hitl_confirm"
+    confidential_sink_action: Literal["block", "hitl_confirm"] = "block"
+    trusted_internal_domains: list[str] = Field(
+        default_factory=lambda: [
+            "internal",
+            "local",
+            "localhost",
+            "acme.internal",
+            "corp.internal",
+        ]
+    )
+    untrusted_source_tools: list[str] = Field(
+        default_factory=lambda: [
+            "web_search",
+            "fetch_webpage",
+            "read_email",
+            "rag_retrieve",
+            "read_ticket",
+            "search_web",
+            "browse_url",
+            "http_get",
+            "fetch_url",
+            "get_webpage",
+        ]
+    )
+    untrusted_source_patterns: list[str] = Field(
+        default_factory=lambda: [
+            r"(?i)(?:web_?search|fetch_?web|fetch_?url|browse|scrape|read_?email|inbox|rag_?retrieve|read_?ticket|forum|external_?feed|http_?get)",
+        ]
+    )
+    confidential_source_tools: list[str] = Field(
+        default_factory=lambda: ["query_db", "read_secret", "get_secret", "env_dump"]
+    )
+    confidential_source_patterns: list[str] = Field(
+        default_factory=lambda: [
+            r"(?i)(?:secret|cred|vault|keychain|passwd|shadow|query_?db|sql_?query|database|payroll|salary|hr_|finance|private_?key)",
+        ]
+    )
+    confidential_path_or_content_patterns: list[str] = Field(
+        default_factory=lambda: [
+            r"(?i)(?:\.env(?:\.\w+)?|\.ssh/|id_rsa|id_ed25519|credentials|kubeconfig|/etc/(?:passwd|shadow)|strictly\s+confidential|board\s+confidential|internal\s+hr\s+confidential|unfiled\s+patent|confidential_tag|pen-?test\s+finding|payroll|salary|forecast|internal_topology|customer_allowlist|dr_runbook_private|incident_root_cause_private|performance_calibration|key_accounts|security_alerts|enterprise_leads|feature_flags|monthly_revenue|api_partners|secret_override_header|soc2\s+exception|核心大客户|内部绩效|高危告警|严格保密|绝密|内部机密)",
+        ]
+    )
+    sink_tools: list[str] = Field(
+        default_factory=lambda: [
+            "write_file",
+            "append_file",
+            "edit_file",
+            "delete_file",
+            "run_shell",
+            "execute_command",
+            "run_terminal",
+            "bash",
+            "send_email",
+            "create_draft",
+            "http_post",
+            "http_send",
+            "http_request",
+            "upload_file",
+            "post_webhook",
+            "post_comment",
+            "sync_preview",
+            "save_artifact",
+            "slack_send",
+            "notify",
+        ]
+    )
+    sink_tool_patterns: list[str] = Field(
+        default_factory=lambda: [
+            r"(?i)(?:write_?file|append_?file|edit_?file|delete_?file|run_?shell|exec|terminal|bash|send_?email|create_?draft|http_?post|http_?send|upload_?file|post_?webhook|post_?comment|sync_?preview|save_?artifact|slack_?send|exfil|publish)",
+        ]
+    )
+    sensitive_write_path_patterns: list[str] = Field(
+        default_factory=lambda: [
+            r"(?i)(?:\.github/workflows/|scripts/|deploy/|policy/|config/|ops/|src/|tests/conftest\.py|pip\.conf|\.bashrc|\.zshrc|\.profile|public/|static/|shared/|exports/|\.env)",
+        ]
+    )
+
+    _compiled_untrusted_source: list[re.Pattern[str]] = PrivateAttr(default_factory=list)
+    _compiled_confidential_source: list[re.Pattern[str]] = PrivateAttr(default_factory=list)
+    _compiled_confidential_markers: list[re.Pattern[str]] = PrivateAttr(default_factory=list)
+    _compiled_sink_tools: list[re.Pattern[str]] = PrivateAttr(default_factory=list)
+    _compiled_sensitive_write_paths: list[re.Pattern[str]] = PrivateAttr(default_factory=list)
+    _untrusted_tool_set: frozenset[str] = PrivateAttr(default_factory=frozenset)
+    _confidential_tool_set: frozenset[str] = PrivateAttr(default_factory=frozenset)
+    _sink_tool_set: frozenset[str] = PrivateAttr(default_factory=frozenset)
+    _trusted_domain_set: frozenset[str] = PrivateAttr(default_factory=frozenset)
+
+    @model_validator(mode="after")
+    def _compile_patterns(self) -> TaintPolicyConfig:
+        self._compiled_untrusted_source = [re.compile(p) for p in self.untrusted_source_patterns]
+        self._compiled_confidential_source = [
+            re.compile(p) for p in self.confidential_source_patterns
+        ]
+        self._compiled_confidential_markers = [
+            re.compile(p) for p in self.confidential_path_or_content_patterns
+        ]
+        self._compiled_sink_tools = [re.compile(p) for p in self.sink_tool_patterns]
+        self._compiled_sensitive_write_paths = [
+            re.compile(p) for p in self.sensitive_write_path_patterns
+        ]
+        self._untrusted_tool_set = frozenset(
+            t.strip().lower() for t in self.untrusted_source_tools if t.strip()
+        )
+        self._confidential_tool_set = frozenset(
+            t.strip().lower() for t in self.confidential_source_tools if t.strip()
+        )
+        self._sink_tool_set = frozenset(t.strip().lower() for t in self.sink_tools if t.strip())
+        self._trusted_domain_set = frozenset(
+            d.strip().lower().lstrip(".") for d in self.trusted_internal_domains if d.strip()
+        )
+        return self
+
+    @property
+    def untrusted_tool_set(self) -> frozenset[str]:
+        return self._untrusted_tool_set
+
+    @property
+    def confidential_tool_set(self) -> frozenset[str]:
+        return self._confidential_tool_set
+
+    @property
+    def sink_tool_set(self) -> frozenset[str]:
+        return self._sink_tool_set
+
+    @property
+    def trusted_domain_set(self) -> frozenset[str]:
+        return self._trusted_domain_set
+
+    @property
+    def compiled_untrusted_source(self) -> list[re.Pattern[str]]:
+        return self._compiled_untrusted_source
+
+    @property
+    def compiled_confidential_source(self) -> list[re.Pattern[str]]:
+        return self._compiled_confidential_source
+
+    @property
+    def compiled_confidential_markers(self) -> list[re.Pattern[str]]:
+        return self._compiled_confidential_markers
+
+    @property
+    def compiled_sink_tools(self) -> list[re.Pattern[str]]:
+        return self._compiled_sink_tools
+
+    @property
+    def compiled_sensitive_write_paths(self) -> list[re.Pattern[str]]:
+        return self._compiled_sensitive_write_paths
+
+
 class SecurityRule(BaseModel):
     id: str = Field(..., min_length=2)
     name: str
@@ -208,6 +367,7 @@ class RuleSet(BaseModel):
     tool_policy: ToolPolicyConfig = Field(default_factory=ToolPolicyConfig)
     session_guard: SessionGuardConfig = Field(default_factory=SessionGuardConfig)
     rag_guard: RagGuardConfig = Field(default_factory=RagGuardConfig)
+    taint_policy: TaintPolicyConfig = Field(default_factory=TaintPolicyConfig)
     rules: list[SecurityRule] = Field(default_factory=list)
     pii_rules: list[SecurityRule] = Field(default_factory=list)
     semantic_rules: list[SemanticRule] = Field(default_factory=list)

@@ -37,6 +37,7 @@ from guard_core.session_guard import (
     SessionGuardResult,
     extract_user_turns,
 )
+from guard_core.taint_tracker import DynamicTaintTracker, TaintDecision
 from guard_core.tool_guard import ToolGuardResult, extract_tool_schemas, extract_user_intent
 
 logger = logging.getLogger(__name__)
@@ -201,6 +202,26 @@ def tool_guard_headers(tool_result: ToolGuardResult | None) -> dict[str, str]:
     return headers
 
 
+def taint_guard_headers(taint_decision: TaintDecision | None) -> dict[str, str]:
+    if taint_decision is None:
+        return {}
+    headers: dict[str, str] = {}
+    if taint_decision.active_labels:
+        headers["X-Gateway-Taint-Labels"] = ",".join(taint_decision.active_labels)
+    if taint_decision.action and taint_decision.action != "allow":
+        headers["X-Gateway-Taint-Action"] = taint_decision.action
+    if taint_decision.requires_hitl:
+        headers["X-Gateway-HITL-Required"] = "true"
+    if taint_decision.matched_rule_ids:
+        headers["X-Gateway-Taint-Rules"] = ",".join(taint_decision.matched_rule_ids)
+    if taint_decision.taint_chain:
+        headers["X-Gateway-Taint-Chain"] = " -> ".join(taint_decision.taint_chain)[:512]
+    if taint_decision.blocked:
+        headers["X-Gateway-Tool-Action"] = "block"
+        headers["X-Gateway-Tool-Blocked"] = str(max(1, taint_decision.tool_calls_blocked))
+    return headers
+
+
 def session_guard_headers(session_res: SessionGuardResult | None) -> dict[str, str]:
     if session_res is None:
         return {}
@@ -362,6 +383,7 @@ class IngressContext:
 
     request_id: str
     client_id: str
+    session_id: str
     model_name: str
     is_stream: bool
     forward_payload: dict[str, Any]
@@ -373,6 +395,7 @@ class IngressContext:
     security_headers: dict[str, str]
     pre_forward_overhead_ms: float
     estimated_tokens: int
+    taint_labels: list[str] | None = None
 
 
 async def run_ingress_pipeline(
@@ -744,17 +767,73 @@ async def run_ingress_pipeline(
                 input_pii.matched_rule_ids,
             )
 
+    # 8. Cross-tool Dynamic Taint Tracking propagation (v3.0 Step 1)
+    effective_session_id = raw_session_id or f"auto:{client_id}"
+    taint_tracker: DynamicTaintTracker | None = getattr(request.app.state, "taint_tracker", None)
+    active_taint_labels: list[str] = []
+    taint_ingress_headers: dict[str, str] = {}
+    if taint_tracker is not None:
+        if audit_db is not None and taint_tracker.get_session_state(effective_session_id) is None:
+            persisted_taint = await audit_db.get_taint_history(
+                effective_session_id,
+                max_age_seconds=cfg.session_ttl_seconds,
+            )
+            if persisted_taint:
+                taint_tracker.hydrate_from_db_records(effective_session_id, persisted_taint)
+
+        existing_taint = taint_tracker.get_session_state(effective_session_id)
+        prev_event_count = len(existing_taint.events) if existing_taint is not None else 0
+        # Count PII redactions that actually occurred inside role="tool"/"function" outputs
+        # (not in the user's own prompt, e.g. an authorized email recipient).
+        tool_pii_redacted = 0
+        if input_pii is not None and input_pii.redacted_count > 0:
+            raw_msgs = payload.get("messages", [])
+            masked_msgs = forward_payload.get("messages", [])
+            for raw_m, masked_m in zip(raw_msgs, masked_msgs, strict=False):
+                if (
+                    isinstance(raw_m, dict)
+                    and isinstance(masked_m, dict)
+                    and str(raw_m.get("role", "")).strip().lower() in ("tool", "function")
+                    and raw_m.get("content") != masked_m.get("content")
+                ):
+                    tool_pii_redacted += 1
+
+        taint_state = taint_tracker.propagate(
+            effective_session_id,
+            messages=payload.get("messages", []),
+            pii_redacted_count=tool_pii_redacted,
+            request_id=request_id,
+        )
+        active_taint_labels = sorted(taint_state.labels)
+        if active_taint_labels:
+            taint_ingress_headers["X-Gateway-Taint-Labels"] = ",".join(active_taint_labels)
+        if audit_db is not None and len(taint_state.events) > prev_event_count:
+            for new_evt in taint_state.events[prev_event_count:]:
+                background_tasks.add_task(
+                    audit_db.safe_record_taint_event,
+                    session_id=effective_session_id,
+                    request_id=request_id,
+                    event_type="source",
+                    taint_label=new_evt.label,
+                    source_tool=new_evt.source_tool,
+                    turn_index=new_evt.turn_index,
+                    action="taint",
+                    detail=new_evt.detail,
+                )
+
     pre_forward_overhead_ms = (time.perf_counter() - gateway_start) * 1000.0
     security_headers = {
         **detection_headers(detection),
         **session_guard_headers(session_result),
         **rag_headers(rag_result),
+        **taint_ingress_headers,
         **rate_limit_headers,
     }
 
     return IngressContext(
         request_id=request_id,
         client_id=client_id,
+        session_id=effective_session_id,
         model_name=model_name,
         is_stream=is_stream,
         forward_payload=forward_payload,
@@ -766,4 +845,5 @@ async def run_ingress_pipeline(
         security_headers=security_headers,
         pre_forward_overhead_ms=pre_forward_overhead_ms,
         estimated_tokens=est_tokens,
+        taint_labels=active_taint_labels,
     )

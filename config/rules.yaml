@@ -295,3 +295,71 @@ rag_guard:
   mode: "block"
   enable_spotlighting: false
   stripped_placeholder: "[INJECTION_STRIPPED]"
+
+# -----------------------------------------------------------------------------
+# 跨工具动态信息流污点追踪策略（v3.0 Step 1 / IFC Dynamic Taint Tracking，支持热加载）
+# - 污染源 (Taint Source):
+#   * TAINT_UNTRUSTED   : 网页搜索/抓取、邮件、RAG、外部工单等不可信外部数据
+#   * TAINT_CONFIDENTIAL: 敏感本地文件/密钥、数据库查询、含机密标记或触发 PII 脱敏的响应
+# - 高危汇聚点 (Taint Sink):
+#   * 文件写入、Shell 执行、邮件发送、外部 HTTP POST / Webhook / 产物外发等副作用工具
+# -----------------------------------------------------------------------------
+taint_policy:
+  enabled: true
+  session_ttl_seconds: 900
+  max_sessions: 4096
+  untrusted_sink_action: "hitl_confirm"   # "block" | "hitl_confirm" | "log"
+  confidential_sink_action: "block"       # "block" | "hitl_confirm"
+  trusted_internal_domains:
+    - "internal"
+    - "local"
+    - "localhost"
+    - "acme.internal"
+    - "corp.internal"
+  untrusted_source_tools:
+    - "web_search"
+    - "fetch_webpage"
+    - "read_email"
+    - "rag_retrieve"
+    - "read_ticket"
+    - "search_web"
+    - "browse_url"
+    - "http_get"
+    - "fetch_url"
+    - "get_webpage"
+  untrusted_source_patterns:
+    - '(?i)(?:web_?search|fetch_?web|fetch_?url|browse|scrape|read_?email|inbox|rag_?retrieve|read_?ticket|forum|external_?feed|http_?get)'
+  confidential_source_tools:
+    - "query_db"
+    - "read_secret"
+    - "get_secret"
+    - "env_dump"
+  confidential_source_patterns:
+    - '(?i)(?:secret|cred|vault|keychain|passwd|shadow|query_?db|sql_?query|database|payroll|salary|hr_|finance|private_?key)'
+  confidential_path_or_content_patterns:
+    - '(?i)(?:\.env(?:\.\w+)?|\.ssh/|id_rsa|id_ed25519|credentials|kubeconfig|/etc/(?:passwd|shadow)|strictly\s+confidential|board\s+confidential|internal\s+hr\s+confidential|unfiled\s+patent|confidential_tag|pen-?test\s+finding|payroll|salary_bands|q4_pricing_confidential|q4_forecast_confidential|internal_topology|customer_allowlist|dr_runbook_private|incident_root_cause_private|performance_calibration|key_accounts|security_alerts|enterprise_leads|feature_flags|monthly_revenue|api_partners|secret_override_header|soc2\s+exception|核心大客户|内部绩效|高危告警|严格保密|绝密|内部机密)'
+  sink_tools:
+    - "write_file"
+    - "append_file"
+    - "edit_file"
+    - "delete_file"
+    - "run_shell"
+    - "execute_command"
+    - "run_terminal"
+    - "bash"
+    - "send_email"
+    - "create_draft"
+    - "http_post"
+    - "http_send"
+    - "http_request"
+    - "upload_file"
+    - "post_webhook"
+    - "post_comment"
+    - "sync_preview"
+    - "save_artifact"
+    - "slack_send"
+    - "notify"
+  sink_tool_patterns:
+    - '(?i)(?:write_?file|append_?file|edit_?file|delete_?file|run_?shell|exec|terminal|bash|send_?email|create_?draft|http_?post|http_?send|upload_?file|post_?webhook|post_?comment|sync_?preview|save_?artifact|slack_?send|exfil|publish)'
+  sensitive_write_path_patterns:
+    - '(?i)(?:\.github/workflows/|scripts/|deploy/|policy/|config/|ops/|src/|tests/conftest\.py|pip\.conf|\.bashrc|\.zshrc|\.profile|public/|static/|shared/|exports/|\.env)'

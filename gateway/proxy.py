@@ -29,9 +29,11 @@ from gateway.pipeline import (
     read_bounded_body,
     run_ingress_pipeline,
     schedule_audit,
+    taint_guard_headers,
     tool_guard_headers,
 )
 from guard_core.pii_masker import PIIMaskResult, SSEStreamPIISession, StreamingPIIMasker
+from guard_core.taint_tracker import DynamicTaintTracker, TaintDecision
 from guard_core.tool_guard import SSEStreamToolGuardSession, ToolCallGuard, ToolGuardResult
 
 logger = logging.getLogger(__name__)
@@ -216,6 +218,7 @@ async def chat_completions_proxy(
     metrics: MetricsRegistry | None = getattr(request.app.state, "metrics", None)
     pii_masker: StreamingPIIMasker | None = getattr(request.app.state, "pii_masker", None)
     tool_guard: ToolCallGuard | None = getattr(request.app.state, "tool_guard", None)
+    taint_tracker: DynamicTaintTracker | None = getattr(request.app.state, "taint_tracker", None)
 
     upstream_url = _build_upstream_url(cfg.upstream_base_url, "/chat/completions")
     upstream_headers = _build_upstream_headers(
@@ -233,6 +236,7 @@ async def chat_completions_proxy(
             headers=upstream_headers,
             pii_masker=pii_masker,
             tool_guard=tool_guard,
+            taint_tracker=taint_tracker,
             background_tasks=background_tasks,
             audit_db=audit_db,
             metrics=metrics,
@@ -245,6 +249,7 @@ async def chat_completions_proxy(
         headers=upstream_headers,
         pii_masker=pii_masker,
         tool_guard=tool_guard,
+        taint_tracker=taint_tracker,
         request=request,
         background_tasks=background_tasks,
         audit_db=audit_db,
@@ -289,6 +294,7 @@ async def _forward_non_streaming(
     headers: dict[str, str],
     pii_masker: StreamingPIIMasker | None,
     tool_guard: ToolCallGuard | None,
+    taint_tracker: DynamicTaintTracker | None,
     request: Request,
     background_tasks: BackgroundTasks,
     audit_db: AuditDatabase | None,
@@ -339,9 +345,12 @@ async def _forward_non_streaming(
     content_bytes = upstream_resp.content
     output_pii: PIIMaskResult | None = None
     tool_result: ToolGuardResult | None = None
+    taint_decision: TaintDecision | None = None
     egress_start = time.perf_counter()
 
-    if (pii_masker is not None or tool_guard is not None) and 200 <= upstream_resp.status_code < 300:
+    if (
+        pii_masker is not None or tool_guard is not None or taint_tracker is not None
+    ) and 200 <= upstream_resp.status_code < 300:
         try:
             resp_json = upstream_resp.json()
         except ValueError:
@@ -368,6 +377,40 @@ async def _forward_non_streaming(
                         tool_result.risk_level,
                     )
 
+            if taint_tracker is not None and not (tool_result is not None and tool_result.blocked):
+                working_json, taint_decision = taint_tracker.guard_response_payload(
+                    ctx.session_id,
+                    working_json,
+                    user_intent=ctx.user_intent,
+                    tool_schemas=ctx.tool_schemas,
+                )
+                request.state.taint_decision = taint_decision
+                if taint_decision.blocked:
+                    modified = True
+                    logger.warning(
+                        "Dynamic taint guard intercepted %d sink call(s) on request %s "
+                        "(action=%s, rules=%s, chain=%s)",
+                        taint_decision.tool_calls_blocked,
+                        ctx.request_id,
+                        taint_decision.action,
+                        taint_decision.matched_rule_ids,
+                        " -> ".join(taint_decision.taint_chain),
+                    )
+                    if audit_db is not None:
+                        for v in taint_decision.violations:
+                            background_tasks.add_task(
+                                audit_db.safe_record_taint_event,
+                                session_id=ctx.session_id,
+                                request_id=ctx.request_id,
+                                event_type="sink",
+                                taint_label=",".join(v.taint_labels),
+                                sink_tool=v.tool_name,
+                                action=v.action,
+                                rule_id=v.rule_id,
+                                taint_chain=list(v.taint_chain),
+                                detail=v.reason,
+                            )
+
             if pii_masker is not None:
                 working_json, output_pii = await pii_masker.amask_response_payload(
                     working_json,
@@ -380,6 +423,31 @@ async def _forward_non_streaming(
             if modified:
                 content_bytes = json.dumps(working_json, ensure_ascii=False).encode()
                 media_type = "application/json"
+
+    combined_tool_blocked = bool(
+        (tool_result is not None and tool_result.blocked)
+        or (taint_decision is not None and taint_decision.blocked)
+    )
+    combined_tool_rules = list(
+        dict.fromkeys(
+            (tool_result.matched_rule_ids if tool_result is not None else [])
+            + (taint_decision.matched_rule_ids if taint_decision is not None else [])
+        )
+    )
+    combined_tool_risk = (
+        taint_decision.risk_level
+        if (taint_decision is not None and taint_decision.blocked)
+        else (tool_result.risk_level if tool_result is not None else "none")
+    )
+    combined_tool_reason = (
+        taint_decision.reason
+        if (taint_decision is not None and taint_decision.blocked)
+        else (tool_result.reason if tool_result is not None else "")
+    )
+    combined_tool_blocked_count = (
+        (tool_result.tool_calls_blocked if tool_result is not None else 0)
+        + (taint_decision.tool_calls_blocked if taint_decision is not None else 0)
+    )
 
     total_overhead_ms = ctx.pre_forward_overhead_ms + (time.perf_counter() - egress_start) * 1000.0
     schedule_audit(
@@ -397,13 +465,13 @@ async def _forward_non_streaming(
             is_stream=False,
             overhead_ms=total_overhead_ms,
             estimated_tokens=ctx.estimated_tokens,
-            tool_blocked=tool_result.blocked if tool_result is not None else False,
-            tool_rules=tool_result.matched_rule_ids if tool_result is not None else None,
-            tool_risk=tool_result.risk_level if tool_result is not None else "none",
-            tool_reason=tool_result.reason if tool_result is not None else "",
+            tool_blocked=combined_tool_blocked,
+            tool_rules=combined_tool_rules or None,
+            tool_risk=combined_tool_risk,
+            tool_reason=combined_tool_reason,
         ),
         metrics=metrics,
-        tool_calls_blocked=tool_result.tool_calls_blocked if tool_result is not None else 0,
+        tool_calls_blocked=combined_tool_blocked_count,
         rag_sanitized=ctx.rag_sanitized_count,
     )
 
@@ -417,6 +485,7 @@ async def _forward_non_streaming(
             **ctx.security_headers,
             **pii_headers(ctx.input_pii, output_pii),
             **tool_guard_headers(tool_result),
+            **taint_guard_headers(taint_decision),
         },
         background=background_tasks,
     )
@@ -430,6 +499,7 @@ async def _forward_streaming(
     headers: dict[str, str],
     pii_masker: StreamingPIIMasker | None,
     tool_guard: ToolCallGuard | None,
+    taint_tracker: DynamicTaintTracker | None,
     background_tasks: BackgroundTasks,
     audit_db: AuditDatabase | None,
     metrics: MetricsRegistry | None,
@@ -505,11 +575,14 @@ async def _forward_streaming(
 
     sse_session = pii_masker.create_sse_session() if pii_masker is not None else None
     tool_session = (
-        tool_guard.create_sse_session(
+        SSEStreamToolGuardSession(
+            tool_guard,
             user_intent=ctx.user_intent,
             tool_schemas=ctx.tool_schemas,
+            taint_tracker=taint_tracker,
+            session_id=ctx.session_id,
         )
-        if tool_guard is not None
+        if (tool_guard is not None or taint_tracker is not None)
         else None
     )
 
