@@ -22,6 +22,7 @@ class GatewaySettings(BaseSettings):
 
     rules_file_path: str = "config/rules.yaml"
     rules_reload_interval_seconds: float = 3.0
+    enable_injection_detector: bool = True
     enable_semantic_detection: bool = False
     embedding_model_name: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
     embedding_backend_type: str = "sentence_transformers"  # "sentence_transformers" | "onnx"
@@ -41,6 +42,7 @@ class GatewaySettings(BaseSettings):
     enable_pii_masking: bool = True
     enable_tool_guard: bool = True
     enable_session_guard: bool = True
+    enable_rag_sanitizer: bool = True
     session_tracking_mode: str = "hybrid"  # "hybrid" | "header_only"
     session_ttl_seconds: int = 900
     rag_indirect_mode: str = "block"
@@ -49,6 +51,11 @@ class GatewaySettings(BaseSettings):
     pii_stream_window_chunks: int = 4
     pii_presidio_entities: str = "PERSON,ORGANIZATION"
     pii_presidio_score_threshold: float = 0.65
+
+    # v3.0 modular ablation switches (Steps 1-3, default False in v2.1.0 baseline)
+    enable_taint_tracker: bool = False
+    enable_intent_aligner: bool = False
+    enable_distilled_rules: bool = False
 
     enable_rate_limit: bool = True
     rate_limit_window_seconds: float = 60.0

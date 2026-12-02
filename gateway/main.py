@@ -182,28 +182,33 @@ def create_app(
                     pii_masker=app.state.pii_masker,
                 )
 
-        app.state.detector = detector or PromptInjectionDetector(
-            rule_loader=loader,
-            enable_semantic=cfg.enable_semantic_detection,
-            embedding_model_name=cfg.embedding_model_name,
-            embedding_backend=resolved_embedding_backend,
-            auto_reload_on_inspect=True,
-            enable_stage4_judge=cfg.enable_stage4_judge,
-            judge_backend=resolved_judge_backend,
-            judge_gray_zone_low=cfg.judge_gray_zone_low,
-            judge_gray_zone_high=cfg.judge_gray_zone_high,
-            judge_min_confidence=cfg.judge_min_confidence,
-            judge_fail_closed=cfg.judge_fail_closed,
-        )
+        if detector is not None:
+            app.state.detector = detector
+        elif cfg.enable_injection_detector:
+            app.state.detector = PromptInjectionDetector(
+                rule_loader=loader,
+                enable_semantic=cfg.enable_semantic_detection,
+                embedding_model_name=cfg.embedding_model_name,
+                embedding_backend=resolved_embedding_backend,
+                auto_reload_on_inspect=True,
+                enable_stage4_judge=cfg.enable_stage4_judge,
+                judge_backend=resolved_judge_backend,
+                judge_gray_zone_low=cfg.judge_gray_zone_low,
+                judge_gray_zone_high=cfg.judge_gray_zone_high,
+                judge_min_confidence=cfg.judge_min_confidence,
+                judge_fail_closed=cfg.judge_fail_closed,
+            )
+        else:
+            app.state.detector = None
 
         if tool_guard is not None:
             app.state.tool_guard = tool_guard
         elif cfg.enable_tool_guard:
             app.state.tool_guard = ToolCallGuard(
                 rule_loader=loader,
-                embedding_backend=embedding_backend,
+                embedding_backend=resolved_embedding_backend,
                 enable_semantic_alignment=bool(
-                    cfg.enable_semantic_detection and embedding_backend is not None
+                    cfg.enable_semantic_detection and resolved_embedding_backend is not None
                 ),
             )
         else:
@@ -221,11 +226,13 @@ def create_app(
 
         if rag_sanitizer is not None:
             app.state.rag_sanitizer = rag_sanitizer
-        else:
+        elif cfg.enable_rag_sanitizer:
             app.state.rag_sanitizer = RagIndirectSanitizer(
                 rule_loader=loader,
                 detector=app.state.detector,
             )
+        else:
+            app.state.rag_sanitizer = None
 
         if rate_limiter is not None:
             app.state.rate_limiter = rate_limiter
@@ -290,6 +297,7 @@ def create_app(
         active_masker: StreamingPIIMasker | None = getattr(app.state, "pii_masker", None)
         active_tool_guard: ToolCallGuard | None = getattr(app.state, "tool_guard", None)
         active_session_guard: SessionGuard | None = getattr(app.state, "session_guard", None)
+        active_rag_sanitizer: RagIndirectSanitizer | None = getattr(app.state, "rag_sanitizer", None)
         active_limiter: RateLimiter | None = getattr(app.state, "rate_limiter", None)
         active_audit: AuditDatabase | None = getattr(app.state, "audit_db", None)
         ruleset = loader.ruleset if loader is not None else None
@@ -305,6 +313,7 @@ def create_app(
             "rules_loaded": len(ruleset.rules) if ruleset else 0,
             "pii_rules_loaded": len(ruleset.pii_rules) if ruleset else 0,
             "semantic_rules_loaded": len(ruleset.semantic_rules) if ruleset else 0,
+            "injection_detector_enabled": active_detector is not None,
             "semantic_detection_enabled": (
                 active_detector.semantic_enabled if active_detector is not None else False
             ),
@@ -315,7 +324,11 @@ def create_app(
             "pii_masking_enabled": active_masker is not None,
             "tool_guard_enabled": active_tool_guard is not None,
             "session_guard_enabled": active_session_guard is not None,
+            "rag_sanitizer_enabled": active_rag_sanitizer is not None,
             "rag_indirect_mode": effective_rag_mode,
+            "taint_tracker_enabled": cfg.enable_taint_tracker,
+            "intent_aligner_enabled": cfg.enable_intent_aligner,
+            "distilled_rules_enabled": cfg.enable_distilled_rules,
             "presidio_enabled": (
                 active_masker.presidio_enabled if active_masker is not None else False
             ),
