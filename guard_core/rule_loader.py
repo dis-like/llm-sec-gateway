@@ -414,12 +414,14 @@ class RuleLoader:
         self,
         rules_path: str | Path,
         *,
+        overlay_path: str | Path | None = None,
         min_check_interval_seconds: float = 0.0,
     ) -> None:
         self.rules_path = Path(rules_path)
+        self.overlay_path = Path(overlay_path) if overlay_path else None
         self._min_check_interval = max(0.0, float(min_check_interval_seconds))
         self._lock = threading.RLock()
-        self._last_mtime: float | None = None
+        self._last_mtime: tuple[int, int | None] | None = None
         self._last_check_monotonic: float = 0.0
         self._generation: int = 0
         self._reload_count: int = 0
@@ -427,6 +429,13 @@ class RuleLoader:
         self._ruleset: RuleSet = self._load_from_disk()
         self._generation = 1
         self._last_check_monotonic = time.monotonic()
+
+    def _current_mtime_key(self) -> tuple[int, int | None]:
+        base_stat = os.stat(self.rules_path)
+        overlay_ns: int | None = None
+        if self.overlay_path is not None and self.overlay_path.exists():
+            overlay_ns = os.stat(self.overlay_path).st_mtime_ns
+        return (base_stat.st_mtime_ns, overlay_ns)
 
     def _load_from_disk(self) -> RuleSet:
         if not self.rules_path.exists():
@@ -436,8 +445,38 @@ class RuleLoader:
         if not isinstance(raw_data, dict):
             raise ValueError(f"Invalid rules YAML format in {self.rules_path}")
 
+        if self.overlay_path is not None and self.overlay_path.exists():
+            overlay_raw = yaml.safe_load(self.overlay_path.read_text(encoding="utf-8"))
+            if isinstance(overlay_raw, dict):
+                base_rules = list(raw_data.get("rules") or [])
+                existing_ids = {str(r.get("id")) for r in base_rules if isinstance(r, dict)}
+                for item in overlay_raw.get("rules") or []:
+                    if isinstance(item, dict) and str(item.get("id")) not in existing_ids:
+                        base_rules.append(item)
+                        existing_ids.add(str(item.get("id")))
+                raw_data["rules"] = base_rules
+
+                base_sem = list(raw_data.get("semantic_rules") or [])
+                sem_by_id = {
+                    str(r.get("id")): r for r in base_sem if isinstance(r, dict) and r.get("id")
+                }
+                for item in overlay_raw.get("semantic_rules") or []:
+                    if not isinstance(item, dict) or not item.get("id"):
+                        continue
+                    sid = str(item["id"])
+                    if sid in sem_by_id:
+                        existing_ex = list(sem_by_id[sid].get("examples") or [])
+                        for ex in item.get("examples") or []:
+                            if ex not in existing_ex:
+                                existing_ex.append(ex)
+                        sem_by_id[sid]["examples"] = existing_ex
+                    elif sid not in existing_ids:
+                        base_sem.append(item)
+                        sem_by_id[sid] = item
+                raw_data["semantic_rules"] = base_sem
+
         ruleset = RuleSet.model_validate(raw_data)
-        self._last_mtime = os.path.getmtime(self.rules_path)
+        self._last_mtime = self._current_mtime_key()
         return ruleset
 
     @property
@@ -467,7 +506,7 @@ class RuleLoader:
         can handle validation failures explicitly.
         """
         with self._lock:
-            current_mtime = os.path.getmtime(self.rules_path)
+            current_mtime = self._current_mtime_key()
             self._last_check_monotonic = time.monotonic()
             if self._last_mtime is None or current_mtime != self._last_mtime:
                 new_ruleset = self._load_from_disk()

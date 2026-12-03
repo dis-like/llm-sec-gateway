@@ -47,10 +47,11 @@ llm-sec-eval = "benchmark.run_eval:main"
 llm-sec-mcp-scan = "mcp_scanner.scanner:main"
 llm-sec-mcp-proxy = "mcp_proxy.proxy:main"
 llm-sec-hook = "agent_hooks.installer:main"
+llm-sec-redteam = "redteam.run_campaign:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["gateway*", "guard_core*", "mcp_scanner*", "mcp_proxy*", "agent_hooks*", "benchmark*"]
+include = ["gateway*", "guard_core*", "mcp_scanner*", "mcp_proxy*", "agent_hooks*", "benchmark*", "redteam*"]
 
 [tool.setuptools.package-data]
 benchmark = ["datasets/*.jsonl", "datasets/*.md", "datasets/external/*.jsonl"]

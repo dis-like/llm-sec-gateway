@@ -243,6 +243,41 @@ ABLATION_PROFILES: dict[str, AblationProfile] = {
             "embedding_backend_type": "onnx",
         },
     ),
+    "v3.0-full": AblationProfile(
+        name="v3.0-full",
+        description="v3.0 Full (Dynamic Taint + Adaptive Risk/Intent + Distilled Policy)",
+        toggles={
+            "enable_injection_detector": True,
+            "enable_semantic_detection": False,
+            "enable_stage4_judge": False,
+            "enable_rag_sanitizer": True,
+            "enable_rag_spotlighting": False,
+            "enable_session_guard": True,
+            "enable_tool_guard": True,
+            "enable_pii_masking": True,
+            "enable_taint_tracker": True,
+            "enable_intent_aligner": True,
+            "enable_distilled_rules": True,
+        },
+    ),
+    "v3.0-full-onnx": AblationProfile(
+        name="v3.0-full-onnx",
+        description="v3.0 Full + Real ONNX INT8 Intent Aligner",
+        toggles={
+            "enable_injection_detector": True,
+            "enable_semantic_detection": False,
+            "enable_stage4_judge": False,
+            "enable_rag_sanitizer": True,
+            "enable_rag_spotlighting": False,
+            "enable_session_guard": True,
+            "enable_tool_guard": True,
+            "enable_pii_masking": True,
+            "enable_taint_tracker": True,
+            "enable_intent_aligner": True,
+            "enable_distilled_rules": True,
+            "embedding_backend_type": "onnx",
+        },
+    ),
 }
 
 

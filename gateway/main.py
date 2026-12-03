@@ -124,6 +124,9 @@ def create_app(
         app.state.metrics = MetricsRegistry()
         loader = RuleLoader(
             cfg.rules_file_path,
+            overlay_path=(
+                cfg.distilled_rules_file_path if cfg.enable_distilled_rules else None
+            ),
             min_check_interval_seconds=cfg.rules_reload_interval_seconds,
         )
         app.state.rule_loader = loader

@@ -56,6 +56,7 @@ class GatewaySettings(BaseSettings):
     enable_taint_tracker: bool = False
     enable_intent_aligner: bool = False
     enable_distilled_rules: bool = False
+    distilled_rules_file_path: str = "config/rules_distilled.yaml"
 
     enable_rate_limit: bool = True
     rate_limit_window_seconds: float = 60.0
