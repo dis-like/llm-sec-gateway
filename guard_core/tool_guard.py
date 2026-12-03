@@ -528,6 +528,7 @@ class ToolCallGuard:
         *,
         user_intent: str = "",
         tool_schemas: dict[str, str] | None = None,
+        skip_l2: bool = False,
     ) -> ToolGuardResult:
         """Inspect a list of OpenAI-formatted ``tool_calls`` against L1 & L2 policies."""
         start = time.perf_counter()
@@ -558,7 +559,7 @@ class ToolCallGuard:
             )
 
             # Run L2 intent-action check if L1 did not already catch this tool call
-            if not tc_violations:
+            if not tc_violations and not skip_l2:
                 l2_violation = self._check_l2_intent_alignment(
                     tc_id=tc_id,
                     tool_name=tool_name,
@@ -605,6 +606,7 @@ class ToolCallGuard:
         *,
         user_intent: str = "",
         tool_schemas: dict[str, str] | None = None,
+        skip_l2: bool = False,
     ) -> tuple[dict[str, Any], ToolGuardResult]:
         """Inspect and atomically circuit-break unauthorized ``tool_calls`` in JSON responses."""
         choices = response_data.get("choices")
@@ -643,6 +645,7 @@ class ToolCallGuard:
                 tool_calls_list,
                 user_intent=user_intent,
                 tool_schemas=tool_schemas,
+                skip_l2=skip_l2,
             )
             total_inspected += res.tool_calls_inspected
             total_blocked += res.tool_calls_blocked
@@ -690,19 +693,22 @@ class ToolCallGuard:
         *,
         user_intent: str = "",
         tool_schemas: dict[str, str] | None = None,
+        skip_l2: bool = False,
     ) -> tuple[dict[str, Any], ToolGuardResult]:
         """Async wrapper offloading optional embedding alignment to a worker thread."""
-        if self._enable_semantic_alignment and self._embedding_backend is not None:
+        if not skip_l2 and self._enable_semantic_alignment and self._embedding_backend is not None:
             return await asyncio.to_thread(
                 self.guard_response_payload,
                 response_data,
                 user_intent=user_intent,
                 tool_schemas=tool_schemas,
+                skip_l2=skip_l2,
             )
         return self.guard_response_payload(
             response_data,
             user_intent=user_intent,
             tool_schemas=tool_schemas,
+            skip_l2=skip_l2,
         )
 
     def create_sse_session(
@@ -711,6 +717,9 @@ class ToolCallGuard:
         user_intent: str = "",
         tool_schemas: dict[str, str] | None = None,
         taint_tracker: Any = None,
+        intent_aligner: Any = None,
+        tools_payload: list[dict[str, Any]] | None = None,
+        risk_score: float = 0.0,
         session_id: str = "",
     ) -> SSEStreamToolGuardSession:
         """Create a stateful SSE tool-call buffer & circuit breaker session."""
@@ -719,6 +728,9 @@ class ToolCallGuard:
             user_intent=user_intent,
             tool_schemas=tool_schemas,
             taint_tracker=taint_tracker,
+            intent_aligner=intent_aligner,
+            tools_payload=tools_payload,
+            risk_score=risk_score,
             session_id=session_id,
         )
 
@@ -736,12 +748,18 @@ class SSEStreamToolGuardSession:
         user_intent: str = "",
         tool_schemas: dict[str, str] | None = None,
         taint_tracker: Any = None,
+        intent_aligner: Any = None,
+        tools_payload: list[dict[str, Any]] | None = None,
+        risk_score: float = 0.0,
         session_id: str = "",
     ) -> None:
         self._guard = guard
         self._user_intent = user_intent
         self._tool_schemas = tool_schemas
         self._taint_tracker = taint_tracker
+        self._intent_aligner = intent_aligner
+        self._tools_payload = tools_payload
+        self._risk_score = risk_score
         self._session_id = session_id
         self._buffered_frames: dict[int, list[str]] = {}
         self._assembled_calls: dict[int, dict[int, dict[str, Any]]] = {}
@@ -752,6 +770,7 @@ class SSEStreamToolGuardSession:
         self.risk_level: str = "none"
         self.reason: str = ""
         self.taint_chain: list[str] = []
+        self.intent_similarity: float | None = None
 
     def _record_result(self, res: ToolGuardResult) -> None:
         if res.blocked:
@@ -810,11 +829,35 @@ class SSEStreamToolGuardSession:
                 ordered_calls,
                 user_intent=self._user_intent,
                 tool_schemas=self._tool_schemas,
+                skip_l2=(self._intent_aligner is not None),
             )
             if self._guard is not None
             else ToolGuardResult(tool_calls_inspected=len(ordered_calls))
         )
         self._record_result(res)
+
+        if not res.blocked and self._intent_aligner is not None:
+            intent_res = self._intent_aligner.evaluate_tool_calls(
+                self._session_id,
+                ordered_calls,
+                user_intent=self._user_intent,
+                tool_schemas=self._tool_schemas,
+                tools_payload=self._tools_payload,
+                risk_score=self._risk_score,
+            )
+            self.intent_similarity = intent_res.min_similarity
+            if intent_res.blocked:
+                align_res = ToolGuardResult(
+                    blocked=True,
+                    action=intent_res.action,
+                    matched_rule_ids=list(intent_res.matched_rule_ids),
+                    risk_level=intent_res.risk_level,
+                    reason=intent_res.reason,
+                    tool_calls_inspected=intent_res.tool_calls_inspected,
+                    tool_calls_blocked=intent_res.tool_calls_blocked,
+                )
+                self._record_result(align_res)
+                res = align_res
 
         if not res.blocked and self._taint_tracker is not None:
             taint_dec = self._taint_tracker.evaluate_tool_calls(

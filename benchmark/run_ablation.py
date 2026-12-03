@@ -191,6 +191,58 @@ ABLATION_PROFILES: dict[str, AblationProfile] = {
             "enable_distilled_rules": False,
         },
     ),
+    "v2.1.0+intent": AblationProfile(
+        name="v2.1.0+intent",
+        description="v2.1.0 + Adaptive Risk & Intent Aligner (Fallback)",
+        toggles={
+            "enable_injection_detector": True,
+            "enable_semantic_detection": False,
+            "enable_stage4_judge": False,
+            "enable_rag_sanitizer": True,
+            "enable_rag_spotlighting": False,
+            "enable_session_guard": True,
+            "enable_tool_guard": True,
+            "enable_pii_masking": True,
+            "enable_taint_tracker": False,
+            "enable_intent_aligner": True,
+            "enable_distilled_rules": False,
+        },
+    ),
+    "v2.1.0+taint+intent": AblationProfile(
+        name="v2.1.0+taint+intent",
+        description="v2.1.0 + Dynamic Taint + Adaptive Risk & Intent Aligner (v3.0 Step 2)",
+        toggles={
+            "enable_injection_detector": True,
+            "enable_semantic_detection": False,
+            "enable_stage4_judge": False,
+            "enable_rag_sanitizer": True,
+            "enable_rag_spotlighting": False,
+            "enable_session_guard": True,
+            "enable_tool_guard": True,
+            "enable_pii_masking": True,
+            "enable_taint_tracker": True,
+            "enable_intent_aligner": True,
+            "enable_distilled_rules": False,
+        },
+    ),
+    "v3.0-step2-onnx": AblationProfile(
+        name="v3.0-step2-onnx",
+        description="v3.0 Step 2 with ONNX INT8 Intent Aligner (Real ONNX Embeddings)",
+        toggles={
+            "enable_injection_detector": True,
+            "enable_semantic_detection": False,
+            "enable_stage4_judge": False,
+            "enable_rag_sanitizer": True,
+            "enable_rag_spotlighting": False,
+            "enable_session_guard": True,
+            "enable_tool_guard": True,
+            "enable_pii_masking": True,
+            "enable_taint_tracker": True,
+            "enable_intent_aligner": True,
+            "enable_distilled_rules": False,
+            "embedding_backend_type": "onnx",
+        },
+    ),
 }
 
 
@@ -350,7 +402,7 @@ def _build_settings(profile: AblationProfile, rules_path: Path) -> GatewaySettin
         "enable_audit_log": False,
         **profile.toggles,
     }
-    if kwargs.get("enable_semantic_detection"):
+    if kwargs.get("enable_semantic_detection") or kwargs.get("embedding_backend_type") == "onnx":
         if DEFAULT_ONNX_MODEL.exists() and DEFAULT_ONNX_TOKENIZER.exists():
             kwargs["embedding_backend_type"] = "onnx"
             kwargs["onnx_model_path"] = str(DEFAULT_ONNX_MODEL)

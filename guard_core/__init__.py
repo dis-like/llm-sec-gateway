@@ -12,6 +12,15 @@ from guard_core.detector import (
     deobfuscate_text,
     extract_inspectable_texts,
 )
+from guard_core.intent_aligner import (
+    IntentAligner,
+    IntentAlignmentResult,
+    IntentCacheEntry,
+    IntentToolViolation,
+    build_tool_action_text,
+    compute_dynamic_semantic_threshold,
+    compute_tool_privilege_weight,
+)
 from guard_core.pii_masker import (
     EntitySpan,
     MicrosoftPresidioBackend,
@@ -31,6 +40,7 @@ from guard_core.rate_limiter import (
     fingerprint_api_key,
 )
 from guard_core.rule_loader import (
+    IntentAlignerConfig,
     RagGuardConfig,
     RuleLoader,
     RuleSet,
@@ -72,6 +82,11 @@ __all__ = [
     "DynamicTaintTracker",
     "EmbeddingBackend",
     "EntitySpan",
+    "IntentAligner",
+    "IntentAlignerConfig",
+    "IntentAlignmentResult",
+    "IntentCacheEntry",
+    "IntentToolViolation",
     "JudgeBackend",
     "JudgeVerdict",
     "MicrosoftPresidioBackend",
@@ -107,7 +122,10 @@ __all__ = [
     "ToolCallViolation",
     "ToolGuardResult",
     "ToolPolicyConfig",
+    "build_tool_action_text",
     "calculate_payload_input_chars",
+    "compute_dynamic_semantic_threshold",
+    "compute_tool_privilege_weight",
     "deobfuscate_text",
     "extract_client_id",
     "extract_inspectable_texts",

@@ -37,7 +37,11 @@ CREATE TABLE IF NOT EXISTS audit_logs (
     pii_output_redacted INTEGER NOT NULL DEFAULT 0,
     gateway_overhead_ms REAL NOT NULL DEFAULT 0.0,
     estimated_tokens INTEGER NOT NULL DEFAULT 0,
-    reason TEXT NOT NULL DEFAULT ''
+    reason TEXT NOT NULL DEFAULT '',
+    risk_score REAL NOT NULL DEFAULT 0.0,
+    dynamic_threshold REAL NOT NULL DEFAULT 0.0,
+    intent_similarity REAL,
+    taint_tags TEXT NOT NULL DEFAULT '[]'
 )
 """
 
@@ -107,6 +111,10 @@ class AuditRecord:
     pii_input_redacted: int = 0
     pii_output_redacted: int = 0
     reason: str = ""
+    risk_score: float = 0.0
+    dynamic_threshold: float = 0.0
+    intent_similarity: float | None = None
+    taint_tags: list[str] = field(default_factory=list)
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -137,12 +145,30 @@ class AuditDatabase:
             await conn.execute(_CREATE_TABLE_SQL)
             await conn.execute(_CREATE_SESSION_RISKS_SQL)
             await conn.execute(_CREATE_TAINT_EVENTS_SQL)
-            # Seamless schema upgrade for pre-v2.0.1 session_risks tables
+            # Seamless schema upgrade for pre-v2.0.1 session_risks and pre-v3.0 audit_logs tables
             cursor = await conn.execute("PRAGMA table_info(session_risks)")
             cols = {str(r[1]) for r in await cursor.fetchall()}
             if "turn_text" not in cols:
                 await conn.execute(
                     "ALTER TABLE session_risks ADD COLUMN turn_text TEXT NOT NULL DEFAULT ''"
+                )
+            cursor_a = await conn.execute("PRAGMA table_info(audit_logs)")
+            audit_cols = {str(r[1]) for r in await cursor_a.fetchall()}
+            if "risk_score" not in audit_cols:
+                await conn.execute(
+                    "ALTER TABLE audit_logs ADD COLUMN risk_score REAL NOT NULL DEFAULT 0.0"
+                )
+            if "dynamic_threshold" not in audit_cols:
+                await conn.execute(
+                    "ALTER TABLE audit_logs ADD COLUMN dynamic_threshold REAL NOT NULL DEFAULT 0.0"
+                )
+            if "intent_similarity" not in audit_cols:
+                await conn.execute(
+                    "ALTER TABLE audit_logs ADD COLUMN intent_similarity REAL"
+                )
+            if "taint_tags" not in audit_cols:
+                await conn.execute(
+                    "ALTER TABLE audit_logs ADD COLUMN taint_tags TEXT NOT NULL DEFAULT '[]'"
                 )
             for idx_sql in _CREATE_INDEXES_SQL:
                 await conn.execute(idx_sql)
@@ -177,8 +203,9 @@ class AuditDatabase:
                     timestamp, request_id, client_id, model, action, blocked,
                     matched_rule_ids, risk_level, detect_stage, status_code,
                     is_stream, pii_input_redacted, pii_output_redacted,
-                    gateway_overhead_ms, estimated_tokens, reason
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    gateway_overhead_ms, estimated_tokens, reason,
+                    risk_score, dynamic_threshold, intent_similarity, taint_tags
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ts_iso,
@@ -197,6 +224,14 @@ class AuditDatabase:
                     round(float(record.gateway_overhead_ms), 3),
                     int(record.estimated_tokens),
                     record.reason,
+                    round(float(record.risk_score), 3),
+                    round(float(record.dynamic_threshold), 3),
+                    (
+                        round(float(record.intent_similarity), 4)
+                        if record.intent_similarity is not None
+                        else None
+                    ),
+                    json.dumps(record.taint_tags, ensure_ascii=False),
                 ),
             )
             await conn.commit()
@@ -290,6 +325,10 @@ class AuditDatabase:
                 item["matched_rule_ids"] = json.loads(item["matched_rule_ids"])
             except (TypeError, json.JSONDecodeError):
                 item["matched_rule_ids"] = []
+            try:
+                item["taint_tags"] = json.loads(item.get("taint_tags") or "[]")
+            except (TypeError, json.JSONDecodeError):
+                item["taint_tags"] = []
             results.append(item)
         return results
 

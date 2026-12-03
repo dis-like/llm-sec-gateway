@@ -26,6 +26,7 @@ from guard_core.detector import (
     OpenAICompatibleJudgeBackend,
     PromptInjectionDetector,
 )
+from guard_core.intent_aligner import IntentAligner
 from guard_core.pii_masker import PresidioBackend, StreamingPIIMasker
 from guard_core.rate_limiter import RateLimiter
 from guard_core.rule_loader import RuleLoader
@@ -106,6 +107,7 @@ def create_app(
     session_guard: SessionGuard | None = None,
     rag_sanitizer: RagIndirectSanitizer | None = None,
     taint_tracker: DynamicTaintTracker | None = None,
+    intent_aligner: IntentAligner | None = None,
     judge_backend: JudgeBackend | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI gateway application.
@@ -160,7 +162,7 @@ def create_app(
         resolved_embedding_backend = embedding_backend
         if (
             resolved_embedding_backend is None
-            and cfg.enable_semantic_detection
+            and (cfg.enable_semantic_detection or cfg.enable_intent_aligner)
             and cfg.embedding_backend_type.strip().lower() == "onnx"
             and cfg.onnx_model_path
             and cfg.onnx_tokenizer_path
@@ -222,6 +224,7 @@ def create_app(
             app.state.session_guard = SessionGuard(
                 rule_loader=loader,
                 detector=app.state.detector,
+                adaptive_mode=cfg.enable_intent_aligner,
             )
         else:
             app.state.session_guard = None
@@ -242,6 +245,16 @@ def create_app(
             app.state.taint_tracker = DynamicTaintTracker(rule_loader=loader)
         else:
             app.state.taint_tracker = None
+
+        if intent_aligner is not None:
+            app.state.intent_aligner = intent_aligner
+        elif cfg.enable_intent_aligner:
+            app.state.intent_aligner = IntentAligner(
+                rule_loader=loader,
+                embedding_backend=resolved_embedding_backend,
+            )
+        else:
+            app.state.intent_aligner = None
 
         if rate_limiter is not None:
             app.state.rate_limiter = rate_limiter
@@ -336,7 +349,7 @@ def create_app(
             "rag_sanitizer_enabled": active_rag_sanitizer is not None,
             "rag_indirect_mode": effective_rag_mode,
             "taint_tracker_enabled": getattr(app.state, "taint_tracker", None) is not None,
-            "intent_aligner_enabled": cfg.enable_intent_aligner,
+            "intent_aligner_enabled": getattr(app.state, "intent_aligner", None) is not None,
             "distilled_rules_enabled": cfg.enable_distilled_rules,
             "presidio_enabled": (
                 active_masker.presidio_enabled if active_masker is not None else False

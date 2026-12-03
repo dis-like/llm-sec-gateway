@@ -22,6 +22,12 @@ from gateway.audit_db import AuditDatabase, AuditRecord, estimate_tokens
 from gateway.config import GatewaySettings
 from gateway.metrics import MetricsRegistry
 from guard_core.detector import DetectionResult, PromptInjectionDetector
+from guard_core.intent_aligner import (
+    IntentAligner,
+    IntentAlignmentResult,
+    compute_dynamic_semantic_threshold,
+    compute_tool_privilege_weight,
+)
 from guard_core.pii_masker import PIIMaskResult, StreamingPIIMasker
 from guard_core.rate_limiter import (
     RateLimiter,
@@ -222,6 +228,22 @@ def taint_guard_headers(taint_decision: TaintDecision | None) -> dict[str, str]:
     return headers
 
 
+def intent_aligner_headers(intent_result: IntentAlignmentResult | None) -> dict[str, str]:
+    if intent_result is None or intent_result.tool_calls_inspected == 0:
+        return {}
+    headers: dict[str, str] = {}
+    if intent_result.min_similarity is not None:
+        headers["X-Gateway-Intent-Similarity"] = f"{intent_result.min_similarity:.4f}"
+    if intent_result.dynamic_threshold > 0.0:
+        headers["X-Gateway-Dynamic-Threshold"] = f"{intent_result.dynamic_threshold:.4f}"
+    if intent_result.matched_rule_ids:
+        headers["X-Gateway-Intent-Rules"] = ",".join(intent_result.matched_rule_ids)
+    if intent_result.blocked:
+        headers["X-Gateway-Tool-Action"] = "block"
+        headers["X-Gateway-Tool-Blocked"] = str(max(1, intent_result.tool_calls_blocked))
+    return headers
+
+
 def session_guard_headers(session_res: SessionGuardResult | None) -> dict[str, str]:
     if session_res is None:
         return {}
@@ -317,6 +339,10 @@ def compose_allowed_audit_record(
     tool_rules: list[str] | None = None,
     tool_risk: str = "none",
     tool_reason: str = "",
+    risk_score: float = 0.0,
+    dynamic_threshold: float = 0.0,
+    intent_similarity: float | None = None,
+    taint_tags: list[str] | None = None,
 ) -> AuditRecord:
     input_redacted = input_pii.redacted_count if input_pii is not None else 0
     matched_rules: list[str] = []
@@ -365,6 +391,10 @@ def compose_allowed_audit_record(
         gateway_overhead_ms=overhead_ms,
         estimated_tokens=estimated_tokens,
         reason=reason,
+        risk_score=risk_score,
+        dynamic_threshold=dynamic_threshold,
+        intent_similarity=intent_similarity,
+        taint_tags=list(taint_tags or []),
     )
 
 
@@ -396,6 +426,10 @@ class IngressContext:
     pre_forward_overhead_ms: float
     estimated_tokens: int
     taint_labels: list[str] | None = None
+    risk_score: float = 0.0
+    dynamic_threshold: float = 0.0
+    tool_privilege_weight: float = 0.0
+    tools_payload: list[dict[str, Any]] | None = None
 
 
 async def run_ingress_pipeline(
@@ -551,10 +585,30 @@ async def run_ingress_pipeline(
             )
 
     # 5. Four-stage prompt injection funnel (Decode -> Regex -> Semantic -> Gray-Zone Judge)
+    intent_aligner: IntentAligner | None = getattr(request.app.state, "intent_aligner", None)
+    tool_schemas = extract_tool_schemas(payload)
+    tools_payload = payload.get("tools") if isinstance(payload.get("tools"), list) else None
+    p_tools = compute_tool_privilege_weight(
+        tools_payload=tools_payload,
+        tool_schemas=tool_schemas,
+    )
+    dynamic_sem_threshold: float | None = None
+    if intent_aligner is not None and rule_loader is not None:
+        base_sem = rule_loader.ruleset.defaults.semantic_similarity_threshold
+        tightening = rule_loader.ruleset.intent_aligner.semantic_threshold_tightening
+        dynamic_sem_threshold = compute_dynamic_semantic_threshold(
+            base_sem,
+            p_tools,
+            tightening_factor=tightening,
+        )
+
     detector: PromptInjectionDetector | None = getattr(request.app.state, "detector", None)
     detection: DetectionResult | None = None
     if detector is not None:
-        detection = await detector.ainspect_payload(working_payload)
+        detection = await detector.ainspect_payload(
+            working_payload,
+            semantic_threshold_override=dynamic_sem_threshold,
+        )
         request.state.detection_result = detection
 
         if detection.blocked:
@@ -585,6 +639,8 @@ async def run_ingress_pipeline(
                     gateway_overhead_ms=overhead_ms,
                     estimated_tokens=est_tokens,
                     reason=detection.reason,
+                    risk_score=100.0,
+                    dynamic_threshold=dynamic_sem_threshold or 0.0,
                 ),
                 metrics=metrics,
             )
@@ -662,6 +718,8 @@ async def run_ingress_pipeline(
             working_payload.get("messages", []),
             prior_turn_risks=prior_turn_risks,
             prior_turn_texts=prior_turn_texts,
+            tool_privilege_weight=p_tools,
+            adaptive_mode=(intent_aligner is not None),
         )
         request.state.session_guard_result = session_result
 
@@ -715,6 +773,8 @@ async def run_ingress_pipeline(
                     gateway_overhead_ms=overhead_ms,
                     estimated_tokens=est_tokens,
                     reason=session_result.reason,
+                    risk_score=session_result.cumulative_risk,
+                    dynamic_threshold=session_result.dynamic_threshold,
                 ),
                 metrics=metrics,
             )
@@ -821,12 +881,29 @@ async def run_ingress_pipeline(
                     detail=new_evt.detail,
                 )
 
+    # 9. Cache first-turn user intent (lazily encoded in one batch with tool_calls on Turn 1)
+    user_intent = extract_user_intent(payload.get("messages", []))
+    if intent_aligner is not None and user_intent and (tools_payload or tool_schemas):
+        intent_aligner.record_session_intent(effective_session_id, user_intent, lazy=True)
+
+    risk_score = session_result.cumulative_risk if session_result is not None else 0.0
+    eff_dyn_threshold = (
+        session_result.dynamic_threshold
+        if session_result is not None
+        else (dynamic_sem_threshold or 0.0)
+    )
+    adaptive_headers: dict[str, str] = {}
+    if intent_aligner is not None:
+        adaptive_headers["X-Gateway-Risk-Score"] = f"{risk_score:.2f}"
+        adaptive_headers["X-Gateway-Dynamic-Threshold"] = f"{eff_dyn_threshold:.2f}"
+
     pre_forward_overhead_ms = (time.perf_counter() - gateway_start) * 1000.0
     security_headers = {
         **detection_headers(detection),
         **session_guard_headers(session_result),
         **rag_headers(rag_result),
         **taint_ingress_headers,
+        **adaptive_headers,
         **rate_limit_headers,
     }
 
@@ -837,8 +914,8 @@ async def run_ingress_pipeline(
         model_name=model_name,
         is_stream=is_stream,
         forward_payload=forward_payload,
-        user_intent=extract_user_intent(payload.get("messages", [])),
-        tool_schemas=extract_tool_schemas(payload),
+        user_intent=user_intent,
+        tool_schemas=tool_schemas,
         detection=detection,
         input_pii=input_pii,
         rag_sanitized_count=rag_result.sanitized_count if rag_result is not None else 0,
@@ -846,4 +923,8 @@ async def run_ingress_pipeline(
         pre_forward_overhead_ms=pre_forward_overhead_ms,
         estimated_tokens=est_tokens,
         taint_labels=active_taint_labels,
+        risk_score=risk_score,
+        dynamic_threshold=eff_dyn_threshold,
+        tool_privilege_weight=p_tools,
+        tools_payload=tools_payload,
     )

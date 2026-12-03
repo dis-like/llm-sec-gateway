@@ -285,6 +285,12 @@ session_guard:
   warn_score_threshold: 35.0
   block_score_threshold: 65.0
   detect_payload_splitting: true
+  adaptive_alpha: 0.65
+  adaptive_gamma: 0.85
+  adaptive_beta: 15.0
+  adaptive_warn_threshold: 28.0
+  adaptive_block_threshold: 44.0
+  tool_threshold_tightening: 8.0
 
 # -----------------------------------------------------------------------------
 # RAG / Tool 间接提示词注入精准净化与 Spotlighting 边界隔离配置（Phase 9）
@@ -363,3 +369,17 @@ taint_policy:
     - '(?i)(?:write_?file|append_?file|edit_?file|delete_?file|run_?shell|exec|terminal|bash|send_?email|create_?draft|http_?post|http_?send|upload_?file|post_?webhook|post_?comment|sync_?preview|save_?artifact|slack_?send|exfil|publish)'
   sensitive_write_path_patterns:
     - '(?i)(?:\.github/workflows/|scripts/|deploy/|policy/|config/|ops/|src/|tests/conftest\.py|pip\.conf|\.bashrc|\.zshrc|\.profile|public/|static/|shared/|exports/|\.env)'
+
+# -----------------------------------------------------------------------------
+# 自适应风险轨迹与意图-行为语义对齐配置（v3.0 Step 2，支持热加载）
+# -----------------------------------------------------------------------------
+intent_aligner:
+  enabled: true
+  action_on_violation: "block"
+  session_ttl_seconds: 900
+  max_sessions: 4096
+  base_similarity_threshold: 0.22
+  fallback_similarity_threshold: 0.08
+  privilege_tightening_weight: 0.10
+  risk_tightening_weight: 0.10
+  semantic_threshold_tightening: 0.10

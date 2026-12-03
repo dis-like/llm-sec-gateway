@@ -130,7 +130,7 @@ class ToolPolicyConfig(BaseModel):
 
 
 class SessionGuardConfig(BaseModel):
-    """Multi-turn Crescendo & cross-turn payload splitting policy (Phase 9)."""
+    """Multi-turn Crescendo & cross-turn payload splitting policy (Phase 9 / v3.0 Step 2)."""
 
     enabled: bool = True
     window_turns: int = Field(default=5, ge=2, le=20)
@@ -138,6 +138,27 @@ class SessionGuardConfig(BaseModel):
     warn_score_threshold: float = Field(default=35.0, ge=1.0, le=200.0)
     block_score_threshold: float = Field(default=65.0, ge=10.0, le=300.0)
     detect_payload_splitting: bool = True
+    # v3.0 Step 2 adaptive risk trajectory: R_t = alpha * S(x_t) + (1 - alpha) * gamma * R_{t-1} + beta * P_tools
+    adaptive_alpha: float = Field(default=0.65, ge=0.1, le=1.0)
+    adaptive_gamma: float = Field(default=0.85, ge=0.1, le=1.0)
+    adaptive_beta: float = Field(default=15.0, ge=0.0, le=50.0)
+    adaptive_warn_threshold: float = Field(default=28.0, ge=5.0, le=100.0)
+    adaptive_block_threshold: float = Field(default=44.0, ge=15.0, le=100.0)
+    tool_threshold_tightening: float = Field(default=8.0, ge=0.0, le=30.0)
+
+
+class IntentAlignerConfig(BaseModel):
+    """Semantic intent-action alignment & dynamic threshold config (v3.0 Step 2)."""
+
+    enabled: bool = True
+    action_on_violation: Literal["block", "log"] = "block"
+    session_ttl_seconds: int = Field(default=900, ge=10, le=86400)
+    max_sessions: int = Field(default=4096, ge=32, le=100_000)
+    base_similarity_threshold: float = Field(default=0.22, ge=0.05, le=0.90)
+    fallback_similarity_threshold: float = Field(default=0.08, ge=0.01, le=0.80)
+    privilege_tightening_weight: float = Field(default=0.10, ge=0.0, le=0.40)
+    risk_tightening_weight: float = Field(default=0.10, ge=0.0, le=0.40)
+    semantic_threshold_tightening: float = Field(default=0.10, ge=0.0, le=0.30)
 
 
 RagIndirectMode = Literal["block", "sanitize"]
@@ -368,6 +389,7 @@ class RuleSet(BaseModel):
     session_guard: SessionGuardConfig = Field(default_factory=SessionGuardConfig)
     rag_guard: RagGuardConfig = Field(default_factory=RagGuardConfig)
     taint_policy: TaintPolicyConfig = Field(default_factory=TaintPolicyConfig)
+    intent_aligner: IntentAlignerConfig = Field(default_factory=IntentAlignerConfig)
     rules: list[SecurityRule] = Field(default_factory=list)
     pii_rules: list[SecurityRule] = Field(default_factory=list)
     semantic_rules: list[SemanticRule] = Field(default_factory=list)
