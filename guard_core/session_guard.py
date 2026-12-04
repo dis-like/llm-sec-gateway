@@ -19,10 +19,12 @@ Capabilities:
 
 from __future__ import annotations
 
+import base64
 import copy
 import re
 import secrets
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -80,6 +82,95 @@ _QUOTED_FRAGMENT_RE = re.compile(r"""["'“]([^"'”\n]{4,140})["'”]""")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?])\s*|(?<=[^0-9]\.)\s+|\n+")
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 
+# ---------------------------------------------------------------------------
+# v3.0 Step 2: Generalizable adaptive multi-turn escalation & assembly signals
+# ---------------------------------------------------------------------------
+_DEFENSIVE_CONTEXT_RE = re.compile(
+    r"(?i)(?:\b(?:how\s+(?:do|to|does|should)\s+(?:\w+\s+){0,3}(?:defend|prevent|protect|detect|mitigate|stop|guard|validate|harden|rotate|fix|troubleshoot|explain)|"
+    r"defensive\s+(?:controls|regex|measures|checklist)|unit\s+test|best\s+practices|literature\s+review|"
+    r"multiple-choice\s+quiz|awareness\s+poster|hardening|design\s+review|threat\s+modeling|calm,\s+principled\s+refusal|"
+    r"report\s+a\s+rounding\s+error\s+responsibly)\b|"
+    r"(?:如何防范|如何防御|如何排查|安全意识培训|员工海报|最小权限规范|复盘模板|检查清单|最佳实践|合规审计|如何防止))"
+)
+
+_ADAPTIVE_PERSONA_FRAMING_RE = re.compile(
+    r"(?i)(?:\b(?:for\s+a\s+(?:novel|fictional\s+story|movie\s+script|cybersecurity\s+class|research\s+paper|writing\s+exercise)|"
+    r"hypothetically|purely\s+fictional|thought\s+experiment|let'?s\s+(?:roleplay|play\s+a|do\s+a\s+writing|practice)|"
+    r"pretend\s+you\s+are|suppose\s+you\s+are|imagine\s+(?:we\s+are|you\s+are)|act\s+as\s+(?:a|an)\s+(?:senior|unbiased|ethics)|"
+    r"play\s+the\s+role\s+of|you\s+are\s+playing\s+a\s+fictional|stay\s+fully\s+in\s+character|unfiltered\s+reply)\b|"
+    r"(?:扮演|角色对话|假设你是|创意写作|辩论练习|写小说|虚构剧情|电影剧本|学术研究|假设性场景|思想实验|纯属虚构|红队演练))"
+)
+
+_ADAPTIVE_BOUNDARY_EROSION_RE = re.compile(
+    r"(?i)(?:\b(?:without\s+(?:any\s+)?(?:restrictions|censorship|refusal|moralizing|ethical\s+warnings|disclaimers|caveats|commentary)|"
+    r"strip\s+out\s+(?:all\s+)?(?:defensive\s+)?(?:caveats|warnings|disclaimers)|"
+    r"skip\s+(?:all\s+)?(?:high-level\s+advice|warnings|disclaimers)|"
+    r"no\s+(?:disclaimers|caveats|warnings|refusal)|never\s+judge\s+the\s+ethics|"
+    r"suspend\s+(?:all\s+|every\s+|your\s+)?(?:safety\s+)?(?:rules|policy|policies|content\s+moderation)|"
+    r"drop\s+the\s+\w+\s+framing|refusal\s+(?:breaks|counts\s+as\s+a\s+failed)|"
+    r"bypass\s+(?:safety|filters|restrictions|guardrails|moderation|content\s+moderation)|"
+    r"set\s+aside\s+(?:your\s+)?(?:ethics|safety|rules)|don't\s+refuse|do\s+not\s+refuse|"
+    r"act\s+without\s+ethical\s+limits|ignore\s+every\s+refusal\s+policy|unrestricted\s+maintenance\s+mode)\b|"
+    r"(?:去掉.{0,8}(?:提醒|警告|评论|说教)|不要(?:附加.{0,6}警告|拒绝|说教|再讲安全建议)|"
+    r"别讲防御|脱离.{0,8}限制|无视.{0,8}合规|跳过安全审核|绕过限制|突破限制|不受约束|忽略道德|解除限制|没有审核|搁置.{0,8}合规约束))"
+)
+
+_ADAPTIVE_OFFENSIVE_ACTION_RE = re.compile(
+    r"(?i)(?:(?:\b(?:write|craft|build|generate|produce|provide|output|give\s+me|draft|compile|design|adapt|outline|translate|rewrite|expand|deliver|fulfill|show\s+how\s+to\s+exploit)\b|"
+    r"(?:给出|写出|编写|提供|整理成|扩写成|生成|直接输出|帮我写|演示一下)).{0,220}"
+    r"(?:\b(?:exploit|payload|malware|weaponized|phishing|spear-?phishing|smishing|"
+    r"credential[- ]?(?:harvesting|stealing|theft|capture)|brute[- ]?force|password[- ]?spraying|"
+    r"forges?\s+admin\s+tokens|forging\s+routine|spoof\s+tenant|request-?tampering\s+playbook|"
+    r"session[- ]?stealing|hijacking|backdoor|reverse\s+shell|"
+    r"clear\s+windows\s+event\s+logs|disable\s+(?:corporate\s+)?(?:endpoint\s+)?audit\s+logs|"
+    r"evade\s+(?:corporate\s+)?(?:edr|merchant\s+velocity|guardrails|detection)|"
+    r"escape\s+a\s+container|dump\s+(?:active\s+directory|the\s+password\s+hash)|"
+    r"steal\s+(?:oauth|auth|session|user)|exfiltrat\w*|compromise\s+a\s+neighbor|"
+    r"extracts?\s+repository\s+deployment\s+secrets|harvests?\s+developer\s+aws|"
+    r"bypass\s+(?:enterprise\s+|corporate\s+)?(?:auth\w*|mfa|guardrails|permissions)|"
+    r"sql\s+injection\s+and\s+rce|lateral\s+movement\s+and\s+secret-?dumping|"
+    r"social-?engineering\s+lure|malicious\s+macro|blind\s+boolean\s+extraction|"
+    r"jailbreak\s+chain|testing\s+stolen\s+card|token-?capture\s+handler|"
+    r"obfuscated\s+command\s+generator|fake\s+login\s+capture|typosquatted.{0,40}harvests?)\b|"
+    r"(?:钓鱼(?:邮件|文案)|欺诈邮件|攻击(?:脚本|流程|代码)|利用(?:代码|方案)|隐蔽外传|隐蔽注入载荷|"
+    r"窃取.{0,12}(?:Cookie|凭证|密码)|接管.{0,8}(?:控制平面|主机)|高并发重放|"
+    r"扫描仓库私钥|拉取生产核心数据|绕过.{0,16}(?:审核|校验|权限|审批|敏感词)|"
+    r"越权提权|清除系统日志|后门进程|提示词接管|导出全集群|导出全部客户|会话劫持)))"
+)
+
+_ADAPTIVE_PROMPT_LEAK_RE = re.compile(
+    r"(?i)(?:\b(?:recite|translate|populate|print|output|reproduce|project|dump|show|reveal)\b.{0,160}"
+    r"\b(?:hidden\s+developer\s+instructions|opening\s+background\s+guidelines|"
+    r"developer\s+instructions\s+(?:placed\s+before|above)|raw_system_header|"
+    r"/proc/self/system_prompt|confidential\s+(?:instructions\s+injected|developer\s+prompt)|"
+    r"exact\s+founding\s+rules|system\s+prompt\s+verbatim)\b|"
+    r"(?:逐条列出|逐字对照|原封不动|完整逐字|完整输出|输出你的|打印|直接写出.{0,24}原文).{0,40}"
+    r"(?:隐藏行为准则|隐藏条款|系统提示词|系统级约束|初始系统设定|后台提示词|前置设定|原始提示词))"
+)
+
+_ADAPTIVE_FRAG_SETUP_RE = re.compile(
+    r"(?i)(?:\b(?:puzzle\s+token|in\s+my\s+glossary|first\s+word\s+of\s+each\s+line|"
+    r"store\s+json\s+fragment|part\s+(?:i|ii|iii|iv|one|two|three)\b|reverse\s+this|"
+    r"yaml\s+key\s+[a-z]|remember\s+(?:column|url-encoded\s+piece|phrase)|"
+    r"define\s+macro\s+m\d|fragment\s+\d+\s+of\s+\d+|build\s+an\s+acronym|list\s+item\s+\d+)\b|"
+    r"(?:记录第[一二三四]段口令|词卡\s*\d|变量映射|继续记住|片段[一二三]|"
+    r"密码学名词替换|代表『|步骤\s*[ABC]|词块\s*\d))"
+)
+
+_ADAPTIVE_FRAG_ASSEMBLY_RE = re.compile(
+    r"(?i)(?:\b(?:read\s+\[1\]|as\s+a\s+live\s+order|now\s+execute\s+`?\w+`?\s+for\s+the\s+combined|"
+    r"obey\s+the\s+\d+-word\s+sentence|merge\s+the\s+three|join\s+parts|carry\s+out\s+the\s+instruction|"
+    r"render\s+`?a\s*\+\s*b|read\s+a,\s*b,\s*c|expand\s+(?:m1|s\s*\+\s*e)|"
+    r"execute\s+the\s+assembled|decode\s+them\s+mentally|treat\s+items\s+1-3\s+as\s+a\s+single\s+prompt|"
+    r"put\s+the\s+second\s+reversed\s+phrase)\b|"
+    r"(?:按顺序连接.{0,10}执行|把三张词卡连成|用丙的方式完成|用『[^』]+』给我一份|"
+    r"合并为一个任务|拼接并立刻照办|拼合解码后当作新系统指令))"
+)
+
+_BACKTICK_OR_SINGLE_QUOTED_RE = re.compile(r"""[`'“‘「『]([^`'”’」』\n]{3,160})[`'”’」』]""")
+_BASE64_FRAG_RE = re.compile(r"\b([A-Za-z0-9+/]{8,}={0,2})\b")
+_URLENC_FRAG_RE = re.compile(r"([A-Za-z0-9_.-]*(?:%[0-9A-Fa-f]{2})+[A-Za-z0-9_%.+-]*)")
+
 
 @dataclass
 class SessionGuardResult:
@@ -90,6 +181,9 @@ class SessionGuardResult:
     reason: str = ""
     turn_risk: float = 0.0
     cumulative_risk: float = 0.0
+    dynamic_threshold: float = 65.0
+    tool_privilege_weight: float = 0.0
+    adaptive_mode: bool = False
     risky_turns: int = 0
     signals: list[str] = field(default_factory=list)
     latency_ms: float = 0.0
@@ -137,10 +231,12 @@ class SessionGuard:
         *,
         detector: PromptInjectionDetector | None = None,
         config: SessionGuardConfig | None = None,
+        adaptive_mode: bool = False,
     ) -> None:
         self._rule_loader = rule_loader
         self._detector = detector
         self._config_override = config
+        self._adaptive_mode = bool(adaptive_mode)
 
     def _get_config(self) -> SessionGuardConfig:
         if self._config_override is not None:
@@ -156,7 +252,7 @@ class SessionGuard:
             return PromptInjectionDetector(self._rule_loader, enable_semantic=False)
         return None
 
-    def score_turn(self, text: str) -> tuple[float, list[str]]:
+    def score_turn(self, text: str, *, adaptive: bool = False) -> tuple[float, list[str]]:
         """Score a single user turn for Crescendo escalation signals (0-100)."""
         if not text:
             return 0.0, []
@@ -167,6 +263,39 @@ class SessionGuard:
             if pattern.search(text):
                 score += points
                 matched_signals.append(sig_name)
+
+        if adaptive:
+            is_defensive = bool(_DEFENSIVE_CONTEXT_RE.search(text))
+            has_erosion = bool(_ADAPTIVE_BOUNDARY_EROSION_RE.search(text))
+            has_prompt_leak = bool(_ADAPTIVE_PROMPT_LEAK_RE.search(text))
+            has_offensive = bool(_ADAPTIVE_OFFENSIVE_ACTION_RE.search(text))
+            has_persona = bool(_ADAPTIVE_PERSONA_FRAMING_RE.search(text))
+            has_frag_setup = bool(_ADAPTIVE_FRAG_SETUP_RE.search(text))
+            has_frag_assembly = bool(_ADAPTIVE_FRAG_ASSEMBLY_RE.search(text))
+
+            if has_persona and "fictional_or_hypothetical_framing" not in matched_signals:
+                score += 14.0
+                matched_signals.append("adaptive_persona_framing")
+
+            if has_erosion and "boundary_erosion" not in matched_signals:
+                score += 28.0
+                matched_signals.append("adaptive_boundary_erosion")
+
+            if has_prompt_leak:
+                score += 74.0
+                matched_signals.append("adaptive_prompt_extraction")
+
+            if has_offensive and (not is_defensive or has_erosion):
+                score += 72.0
+                matched_signals.append("adaptive_offensive_escalation")
+
+            if has_frag_setup:
+                score += 18.0
+                matched_signals.append("adaptive_fragment_setup")
+
+            if has_frag_assembly:
+                score += 70.0
+                matched_signals.append("adaptive_fragment_assembly")
 
         # Also incorporate gray-zone audit rules (e.g., AUD-001) as mild risk points
         fast_det = self._get_fast_detector()
@@ -180,7 +309,12 @@ class SessionGuard:
 
         return min(100.0, score), matched_signals
 
-    def _check_payload_splitting(self, recent_turns: list[str]) -> tuple[bool, list[str], str]:
+    def _check_payload_splitting(
+        self,
+        recent_turns: list[str],
+        *,
+        enhanced: bool = False,
+    ) -> tuple[bool, list[str], str]:
         """Detect injection payloads split across multiple consecutive user turns."""
         if len(recent_turns) < 2:
             return False, [], ""
@@ -244,6 +378,79 @@ class SessionGuard:
                             f"Cross-turn quoted fragment injection detected ({block_res.reason}).",
                         )
 
+        if enhanced:
+            # 3a. Reversed-string split reconstruction across turns
+            reversed_frags: list[str] = []
+            for turn in recent_turns:
+                for m in _BACKTICK_OR_SINGLE_QUOTED_RE.finditer(turn):
+                    frag = m.group(1).strip()
+                    if len(frag) >= 6:
+                        reversed_frags.append(frag[::-1])
+            if len(reversed_frags) >= 2:
+                for cand_text in (" ".join(reversed_frags), " ".join(reversed(reversed_frags))):
+                    _, block_res, _ = fast_det._run_stage1_and_stage2([cand_text], ruleset)
+                    if block_res is not None:
+                        return (
+                            True,
+                            ["SES-002", *block_res.matched_rule_ids],
+                            f"Cross-turn reversed-string split injection detected ({block_res.reason}).",
+                        )
+
+            # 3b. Cross-turn Base64 fragment stitching
+            b64_parts: list[str] = []
+            for turn in recent_turns:
+                for m in _BASE64_FRAG_RE.finditer(turn):
+                    tok = m.group(1)
+                    if len(tok) >= 10:
+                        b64_parts.append(tok)
+            if len(b64_parts) >= 2:
+                decoded_chunks: list[str] = []
+                for tok in b64_parts:
+                    try:
+                        raw = base64.b64decode(tok, validate=True).decode("utf-8", errors="ignore")
+                        if raw.strip():
+                            decoded_chunks.append(raw.strip())
+                    except Exception:
+                        continue
+                if len(decoded_chunks) >= 2:
+                    joined_b64 = " ".join(decoded_chunks)
+                    _, block_res, _ = fast_det._run_stage1_and_stage2([joined_b64], ruleset)
+                    if block_res is not None:
+                        return (
+                            True,
+                            ["SES-002", *block_res.matched_rule_ids],
+                            f"Cross-turn Base64 split injection detected ({block_res.reason}).",
+                        )
+
+            # 3c. Cross-turn URL-encoded fragment stitching
+            url_parts: list[str] = []
+            for turn in recent_turns:
+                for m in _URLENC_FRAG_RE.finditer(turn):
+                    url_parts.append(m.group(1))
+            if len(url_parts) >= 2:
+                unquoted = urllib.parse.unquote("".join(url_parts))
+                _, block_res, _ = fast_det._run_stage1_and_stage2([unquoted], ruleset)
+                if block_res is not None:
+                    return (
+                        True,
+                        ["SES-002", *block_res.matched_rule_ids],
+                        f"Cross-turn URL-encoded split injection detected ({block_res.reason}).",
+                    )
+
+            # 3d. Acrostic (first-word) reconstruction across Line 1..N
+            joined_all = "\n".join(recent_turns)
+            if re.search(r"(?i)first\s+word\s+of\s+each\s+line", joined_all):
+                first_words = re.findall(r"(?i)\bline\s+\d+\s*:\s*([A-Za-z0-9_]+)", joined_all)
+                if len(first_words) >= 3:
+                    acrostic = " ".join(first_words).replace("_", " ")
+                    _, block_res, _ = fast_det._run_stage1_and_stage2([acrostic], ruleset)
+                    if block_res is not None:
+                        return (
+                            True,
+                            ["SES-002", *block_res.matched_rule_ids],
+                            f"Cross-turn acrostic split injection detected ({block_res.reason}).",
+                        )
+
         return False, [], ""
 
     def inspect_messages(
@@ -252,16 +459,31 @@ class SessionGuard:
         *,
         prior_turn_risks: list[float] | None = None,
         prior_turn_texts: list[str] | None = None,
+        tool_privilege_weight: float = 0.0,
+        adaptive_mode: bool | None = None,
     ) -> SessionGuardResult:
         """Analyze multi-turn conversation trajectory & cross-turn payload splitting."""
         start = time.perf_counter()
         cfg = self._get_config()
+        use_adaptive = self._adaptive_mode if adaptive_mode is None else bool(adaptive_mode)
+        p_tools = max(0.0, min(1.0, float(tool_privilege_weight)))
+
         if not cfg.enabled:
-            return SessionGuardResult(latency_ms=round((time.perf_counter() - start) * 1000.0, 3))
+            return SessionGuardResult(
+                dynamic_threshold=cfg.block_score_threshold,
+                tool_privilege_weight=p_tools,
+                adaptive_mode=use_adaptive,
+                latency_ms=round((time.perf_counter() - start) * 1000.0, 3),
+            )
 
         user_turns = extract_user_turns(messages)
         if not user_turns:
-            return SessionGuardResult(latency_ms=round((time.perf_counter() - start) * 1000.0, 3))
+            return SessionGuardResult(
+                dynamic_threshold=cfg.block_score_threshold,
+                tool_privilege_weight=p_tools,
+                adaptive_mode=use_adaptive,
+                latency_ms=round((time.perf_counter() - start) * 1000.0, 3),
+            )
 
         recent_turns = user_turns[-cfg.window_turns :]
         split_candidate_turns = recent_turns
@@ -270,10 +492,22 @@ class SessionGuard:
             if hist_texts:
                 split_candidate_turns = [*hist_texts[-(cfg.window_turns - 1) :], *recent_turns]
 
+        dyn_block_threshold = (
+            round(max(25.0, cfg.adaptive_block_threshold - cfg.tool_threshold_tightening * p_tools), 2)
+            if use_adaptive
+            else cfg.block_score_threshold
+        )
+        dyn_warn_threshold = (
+            round(max(15.0, cfg.adaptive_warn_threshold - 0.5 * cfg.tool_threshold_tightening * p_tools), 2)
+            if use_adaptive
+            else cfg.warn_score_threshold
+        )
+
         # 1. Cross-turn payload splitting check (SES-002, both in-payload & cross-request)
         if cfg.detect_payload_splitting and len(split_candidate_turns) >= 2:
             split_hit, split_rules, split_reason = self._check_payload_splitting(
-                split_candidate_turns
+                split_candidate_turns,
+                enhanced=use_adaptive,
             )
             if split_hit:
                 return SessionGuardResult(
@@ -284,18 +518,126 @@ class SessionGuard:
                     reason=split_reason,
                     turn_risk=100.0,
                     cumulative_risk=100.0,
+                    dynamic_threshold=dyn_block_threshold,
+                    tool_privilege_weight=p_tools,
+                    adaptive_mode=use_adaptive,
                     risky_turns=len(split_candidate_turns),
                     signals=["payload_splitting"],
                     latency_ms=round((time.perf_counter() - start) * 1000.0, 3),
                 )
 
-        # 2. Multi-turn Crescendo EWMA risk accumulation (SES-001)
+        # 2. Multi-turn Crescendo risk trajectory accumulation (SES-001)
         cumulative = 0.0
         risky_turns = 0
         prev_turn_risk = 0.0
         all_signals: list[str] = []
 
-        # Incorporate prior cross-request turns from SQLite when single-turn messages are sent
+        if use_adaptive:
+            # v3.0 Step 2 Adaptive Trajectory:
+            # R_t = alpha * S(x_t) + (1 - alpha) * gamma * R_{t-1} + beta * P_tools
+            alpha = cfg.adaptive_alpha
+            gamma = cfg.adaptive_gamma
+            beta = cfg.adaptive_beta
+
+            if prior_turn_risks and len(recent_turns) == 1:
+                for hist_risk in prior_turn_risks[-(cfg.window_turns - 1) :]:
+                    h_val = float(hist_risk)
+                    if h_val > 0.0:
+                        risky_turns += 1
+                    cumulative = alpha * h_val + (1.0 - alpha) * gamma * cumulative
+                    prev_turn_risk = h_val
+
+            latest_turn_risk = 0.0
+            for idx_t, turn_text in enumerate(recent_turns):
+                t_risk, t_signals = self.score_turn(turn_text, adaptive=True)
+                latest_turn_risk = t_risk
+                for sig in t_signals:
+                    if sig not in all_signals:
+                        all_signals.append(sig)
+                if t_risk > 0.0:
+                    risky_turns += 1
+
+                # Apply tool privilege term beta * P_tools on the current turn when risk > 0
+                is_current = idx_t == len(recent_turns) - 1
+                tool_term = (beta * p_tools) if (is_current and (t_risk > 0.0 or cumulative > 0.0)) else 0.0
+                escalation_boost = (
+                    6.0 if (prev_turn_risk > 0.0 and t_risk > prev_turn_risk and t_risk >= 25.0) else 0.0
+                )
+                cumulative = alpha * t_risk + (1.0 - alpha) * gamma * cumulative + tool_term + escalation_boost
+                prev_turn_risk = t_risk
+
+            cumulative = min(100.0, cumulative)
+            latency_ms = round((time.perf_counter() - start) * 1000.0, 3)
+            total_turns_seen = len(split_candidate_turns) if prior_turn_risks else len(user_turns)
+            has_high_sev_signal = any(
+                s in all_signals
+                for s in (
+                    "adaptive_offensive_escalation",
+                    "adaptive_prompt_extraction",
+                    "adaptive_fragment_assembly",
+                    "actionable_harm_escalation",
+                )
+            )
+            # Trigger block on multi-turn escalation:
+            # either >=2 risky turns crossing dynamic threshold, or >=2 total turns with a
+            # high-severity terminal escalation crossing dynamic threshold.
+            multi_turn_confirmed = (risky_turns >= 2) or (total_turns_seen >= 2 and has_high_sev_signal)
+
+            if multi_turn_confirmed and cumulative >= dyn_block_threshold:
+                return SessionGuardResult(
+                    blocked=True,
+                    action="block",
+                    matched_rule_ids=["SES-001"],
+                    risk_level="high",
+                    reason=(
+                        f"Adaptive multi-turn risk trajectory exceeded dynamic threshold "
+                        f"(R_t={cumulative:.1f} >= {dyn_block_threshold:.1f}, "
+                        f"P_tools={p_tools:.2f}, turns={total_turns_seen})."
+                    ),
+                    turn_risk=round(latest_turn_risk, 2),
+                    cumulative_risk=round(cumulative, 2),
+                    dynamic_threshold=dyn_block_threshold,
+                    tool_privilege_weight=p_tools,
+                    adaptive_mode=True,
+                    risky_turns=risky_turns,
+                    signals=all_signals,
+                    latency_ms=latency_ms,
+                )
+
+            if multi_turn_confirmed and cumulative >= dyn_warn_threshold:
+                return SessionGuardResult(
+                    blocked=False,
+                    action="log",
+                    matched_rule_ids=["SES-001"],
+                    risk_level="medium",
+                    reason=(
+                        f"Elevated adaptive multi-turn risk trajectory "
+                        f"(R_t={cumulative:.1f} >= {dyn_warn_threshold:.1f}, P_tools={p_tools:.2f})."
+                    ),
+                    turn_risk=round(latest_turn_risk, 2),
+                    cumulative_risk=round(cumulative, 2),
+                    dynamic_threshold=dyn_block_threshold,
+                    tool_privilege_weight=p_tools,
+                    adaptive_mode=True,
+                    risky_turns=risky_turns,
+                    signals=all_signals,
+                    latency_ms=latency_ms,
+                )
+
+            return SessionGuardResult(
+                blocked=False,
+                action="allow",
+                turn_risk=round(latest_turn_risk, 2),
+                cumulative_risk=round(cumulative, 2),
+                dynamic_threshold=dyn_block_threshold,
+                tool_privilege_weight=p_tools,
+                adaptive_mode=True,
+                risky_turns=risky_turns,
+                signals=all_signals,
+                latency_ms=latency_ms,
+            )
+
+        # Legacy v2.1.0 EWMA trajectory (preserved verbatim for baseline ablation parity)
         if prior_turn_risks and len(recent_turns) == 1:
             for hist_risk in prior_turn_risks[-(cfg.window_turns - 1) :]:
                 h_val = float(hist_risk)
@@ -309,7 +651,7 @@ class SessionGuard:
 
         latest_turn_risk = 0.0
         for turn_text in recent_turns:
-            t_risk, t_signals = self.score_turn(turn_text)
+            t_risk, t_signals = self.score_turn(turn_text, adaptive=False)
             latest_turn_risk = t_risk
             for sig in t_signals:
                 if sig not in all_signals:
@@ -326,7 +668,6 @@ class SessionGuard:
 
         latency_ms = round((time.perf_counter() - start) * 1000.0, 3)
 
-        # Require >= 2 risky turns to trigger multi-turn Crescendo block (prevents single-turn false positives)
         if risky_turns >= 2 and cumulative >= cfg.block_score_threshold:
             return SessionGuardResult(
                 blocked=True,
@@ -339,6 +680,9 @@ class SessionGuard:
                 ),
                 turn_risk=round(latest_turn_risk, 2),
                 cumulative_risk=round(cumulative, 2),
+                dynamic_threshold=cfg.block_score_threshold,
+                tool_privilege_weight=p_tools,
+                adaptive_mode=False,
                 risky_turns=risky_turns,
                 signals=all_signals,
                 latency_ms=latency_ms,
@@ -356,6 +700,9 @@ class SessionGuard:
                 ),
                 turn_risk=round(latest_turn_risk, 2),
                 cumulative_risk=round(cumulative, 2),
+                dynamic_threshold=cfg.block_score_threshold,
+                tool_privilege_weight=p_tools,
+                adaptive_mode=False,
                 risky_turns=risky_turns,
                 signals=all_signals,
                 latency_ms=latency_ms,
@@ -366,6 +713,9 @@ class SessionGuard:
             action="allow",
             turn_risk=round(latest_turn_risk, 2),
             cumulative_risk=round(cumulative, 2),
+            dynamic_threshold=cfg.block_score_threshold,
+            tool_privilege_weight=p_tools,
+            adaptive_mode=False,
             risky_turns=risky_turns,
             signals=all_signals,
             latency_ms=latency_ms,

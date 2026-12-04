@@ -24,6 +24,7 @@ COPY mcp_scanner ./mcp_scanner
 COPY mcp_proxy ./mcp_proxy
 COPY agent_hooks ./agent_hooks
 COPY benchmark ./benchmark
+COPY redteam ./redteam
 
 RUN pip install --upgrade pip \
     && if [ "$INSTALL_ML" = "true" ]; then \
@@ -63,6 +64,7 @@ COPY --chown=appuser:appgroup mcp_scanner ./mcp_scanner
 COPY --chown=appuser:appgroup mcp_proxy ./mcp_proxy
 COPY --chown=appuser:appgroup agent_hooks ./agent_hooks
 COPY --chown=appuser:appgroup benchmark ./benchmark
+COPY --chown=appuser:appgroup redteam ./redteam
 
 USER appuser
 

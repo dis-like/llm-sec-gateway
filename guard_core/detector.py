@@ -19,6 +19,7 @@ import base64
 import json
 import logging
 import math
+import os
 import re
 import secrets
 import threading
@@ -161,8 +162,15 @@ class ONNXEmbeddingBackend:
                         f"ONNX model file not found: {self.model_path}"
                     )
                 logger.info("Loading ONNX semantic model: %s", self.model_path)
+                sess_opts = ort.SessionOptions()
+                sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                env_threads = os.environ.get("ORT_INTRA_OP_NUM_THREADS", "").strip()
+                intra_threads = int(env_threads) if env_threads.isdigit() and int(env_threads) > 0 else 4
+                sess_opts.intra_op_num_threads = intra_threads
+                sess_opts.inter_op_num_threads = 1
                 self._session = ort.InferenceSession(
                     str(self.model_path),
+                    sess_options=sess_opts,
                     providers=list(self.providers),
                 )
 
@@ -225,9 +233,11 @@ class ONNXEmbeddingBackend:
         ]
 
         # Build ONNX input feed matching session input names (numpy int64 when available)
+        np_mod: Any = None
         try:
             import numpy as np  # type: ignore[import-not-found]
 
+            np_mod = np
             arr_ids: Any = np.asarray(input_ids, dtype=np.int64)
             arr_mask: Any = np.asarray(attention_mask, dtype=np.int64)
             arr_type: Any = np.asarray(token_type_ids, dtype=np.int64)
@@ -245,10 +255,25 @@ class ONNXEmbeddingBackend:
 
         outputs = session.run(None, feed)
         first_out = outputs[0]
+
+        # Fast vectorized NumPy attention-masked mean pooling + L2 normalization (~0.02ms)
+        if np_mod is not None and isinstance(first_out, np_mod.ndarray):
+            if first_out.ndim == 3:
+                mask_f = np_mod.asarray(attention_mask, dtype=np_mod.float32)[..., None]
+                summed = (first_out * mask_f).sum(axis=1)
+                counts = np_mod.clip(mask_f.sum(axis=1), 1e-12, None)
+                pooled = summed / counts
+            else:
+                pooled = first_out.astype(np_mod.float32, copy=False)
+            norms = np_mod.linalg.norm(pooled, axis=1, keepdims=True)
+            norms = np_mod.where(norms > 1e-12, norms, 1.0)
+            normalized = pooled / norms
+            return [list(map(float, row)) for row in normalized.tolist()]
+
         if hasattr(first_out, "tolist"):
             first_out = first_out.tolist()
 
-        # Support both 3D token embeddings [B, T, H] and pre-pooled 2D sentence embeddings [B, H]
+        # Pure-Python fallback supporting both 3D [B, T, H] and pre-pooled 2D [B, H]
         if first_out and isinstance(first_out[0], list) and first_out[0] and isinstance(first_out[0][0], list):
             return self._mean_pool_and_normalize(first_out, attention_mask)
         return [_normalize_vector(vec) for vec in first_out]
@@ -874,8 +899,15 @@ class PromptInjectionDetector:
         candidates: list[DecodedCandidate],
         ruleset: RuleSet,
         generation: int,
+        *,
+        semantic_threshold_override: float | None = None,
     ) -> DetectionResult | None:
-        res, _, _ = self._run_stage3_semantic_with_meta(candidates, ruleset, generation)
+        res, _, _ = self._run_stage3_semantic_with_meta(
+            candidates,
+            ruleset,
+            generation,
+            semantic_threshold_override=semantic_threshold_override,
+        )
         return res
 
     def _run_stage3_semantic_with_meta(
@@ -883,6 +915,8 @@ class PromptInjectionDetector:
         candidates: list[DecodedCandidate],
         ruleset: RuleSet,
         generation: int,
+        *,
+        semantic_threshold_override: float | None = None,
     ) -> tuple[DetectionResult | None, float | None, str | None]:
         if not self._enable_semantic or not candidates:
             return None, None, None
@@ -930,7 +964,12 @@ class PromptInjectionDetector:
                 if best_overall_score is None or score > best_overall_score:
                     best_overall_score = score
                     best_overall_seg = seg
-                if score < entry.threshold:
+                eff_threshold = (
+                    min(entry.threshold, semantic_threshold_override)
+                    if semantic_threshold_override is not None
+                    else entry.threshold
+                )
+                if score < eff_threshold:
                     continue
                 if entry.rule.action == "block":
                     if best_block is None or score > best_block[0]:
@@ -1080,7 +1119,12 @@ class PromptInjectionDetector:
             return log_result
         return DetectionResult()
 
-    def inspect_texts(self, texts: list[str]) -> DetectionResult:
+    def inspect_texts(
+        self,
+        texts: list[str],
+        *,
+        semantic_threshold_override: float | None = None,
+    ) -> DetectionResult:
         """Inspect one or more untrusted text segments synchronously."""
         start = time.perf_counter()
         if self._auto_reload_on_inspect:
@@ -1094,7 +1138,12 @@ class PromptInjectionDetector:
             block_result.latency_ms = round((time.perf_counter() - start) * 1000.0, 3)
             return block_result
 
-        semantic_result = self._run_stage3_semantic(candidates, ruleset, generation)
+        semantic_result = self._run_stage3_semantic(
+            candidates,
+            ruleset,
+            generation,
+            semantic_threshold_override=semantic_threshold_override,
+        )
         final = self._merge_results(log_result, semantic_result)
         final.latency_ms = round((time.perf_counter() - start) * 1000.0, 3)
         return final
@@ -1103,12 +1152,25 @@ class PromptInjectionDetector:
         """Inspect a single text string through the three-stage funnel."""
         return self.inspect_texts([text] if text else [])
 
-    def inspect_payload(self, payload: dict[str, Any]) -> DetectionResult:
+    def inspect_payload(
+        self,
+        payload: dict[str, Any],
+        *,
+        semantic_threshold_override: float | None = None,
+    ) -> DetectionResult:
         """Inspect an OpenAI ``/v1/chat/completions`` JSON payload synchronously."""
         texts = extract_inspectable_texts(payload)
-        return self.inspect_texts(texts)
+        return self.inspect_texts(
+            texts,
+            semantic_threshold_override=semantic_threshold_override,
+        )
 
-    async def ainspect_payload(self, payload: dict[str, Any]) -> DetectionResult:
+    async def ainspect_payload(
+        self,
+        payload: dict[str, Any],
+        *,
+        semantic_threshold_override: float | None = None,
+    ) -> DetectionResult:
         """Async inspection entry for FastAPI routes.
 
         Runs Stage 1 + Stage 2 inline (<1ms) and offloads Stage 3 semantic
@@ -1136,6 +1198,7 @@ class PromptInjectionDetector:
                 candidates,
                 ruleset,
                 generation,
+                semantic_threshold_override=semantic_threshold_override,
             )
 
         if (

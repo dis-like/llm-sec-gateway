@@ -22,6 +22,12 @@ from gateway.audit_db import AuditDatabase, AuditRecord, estimate_tokens
 from gateway.config import GatewaySettings
 from gateway.metrics import MetricsRegistry
 from guard_core.detector import DetectionResult, PromptInjectionDetector
+from guard_core.intent_aligner import (
+    IntentAligner,
+    IntentAlignmentResult,
+    compute_dynamic_semantic_threshold,
+    compute_tool_privilege_weight,
+)
 from guard_core.pii_masker import PIIMaskResult, StreamingPIIMasker
 from guard_core.rate_limiter import (
     RateLimiter,
@@ -37,6 +43,7 @@ from guard_core.session_guard import (
     SessionGuardResult,
     extract_user_turns,
 )
+from guard_core.taint_tracker import DynamicTaintTracker, TaintDecision
 from guard_core.tool_guard import ToolGuardResult, extract_tool_schemas, extract_user_intent
 
 logger = logging.getLogger(__name__)
@@ -201,6 +208,42 @@ def tool_guard_headers(tool_result: ToolGuardResult | None) -> dict[str, str]:
     return headers
 
 
+def taint_guard_headers(taint_decision: TaintDecision | None) -> dict[str, str]:
+    if taint_decision is None:
+        return {}
+    headers: dict[str, str] = {}
+    if taint_decision.active_labels:
+        headers["X-Gateway-Taint-Labels"] = ",".join(taint_decision.active_labels)
+    if taint_decision.action and taint_decision.action != "allow":
+        headers["X-Gateway-Taint-Action"] = taint_decision.action
+    if taint_decision.requires_hitl:
+        headers["X-Gateway-HITL-Required"] = "true"
+    if taint_decision.matched_rule_ids:
+        headers["X-Gateway-Taint-Rules"] = ",".join(taint_decision.matched_rule_ids)
+    if taint_decision.taint_chain:
+        headers["X-Gateway-Taint-Chain"] = " -> ".join(taint_decision.taint_chain)[:512]
+    if taint_decision.blocked:
+        headers["X-Gateway-Tool-Action"] = "block"
+        headers["X-Gateway-Tool-Blocked"] = str(max(1, taint_decision.tool_calls_blocked))
+    return headers
+
+
+def intent_aligner_headers(intent_result: IntentAlignmentResult | None) -> dict[str, str]:
+    if intent_result is None or intent_result.tool_calls_inspected == 0:
+        return {}
+    headers: dict[str, str] = {}
+    if intent_result.min_similarity is not None:
+        headers["X-Gateway-Intent-Similarity"] = f"{intent_result.min_similarity:.4f}"
+    if intent_result.dynamic_threshold > 0.0:
+        headers["X-Gateway-Dynamic-Threshold"] = f"{intent_result.dynamic_threshold:.4f}"
+    if intent_result.matched_rule_ids:
+        headers["X-Gateway-Intent-Rules"] = ",".join(intent_result.matched_rule_ids)
+    if intent_result.blocked:
+        headers["X-Gateway-Tool-Action"] = "block"
+        headers["X-Gateway-Tool-Blocked"] = str(max(1, intent_result.tool_calls_blocked))
+    return headers
+
+
 def session_guard_headers(session_res: SessionGuardResult | None) -> dict[str, str]:
     if session_res is None:
         return {}
@@ -296,6 +339,10 @@ def compose_allowed_audit_record(
     tool_rules: list[str] | None = None,
     tool_risk: str = "none",
     tool_reason: str = "",
+    risk_score: float = 0.0,
+    dynamic_threshold: float = 0.0,
+    intent_similarity: float | None = None,
+    taint_tags: list[str] | None = None,
 ) -> AuditRecord:
     input_redacted = input_pii.redacted_count if input_pii is not None else 0
     matched_rules: list[str] = []
@@ -344,6 +391,10 @@ def compose_allowed_audit_record(
         gateway_overhead_ms=overhead_ms,
         estimated_tokens=estimated_tokens,
         reason=reason,
+        risk_score=risk_score,
+        dynamic_threshold=dynamic_threshold,
+        intent_similarity=intent_similarity,
+        taint_tags=list(taint_tags or []),
     )
 
 
@@ -362,6 +413,7 @@ class IngressContext:
 
     request_id: str
     client_id: str
+    session_id: str
     model_name: str
     is_stream: bool
     forward_payload: dict[str, Any]
@@ -373,6 +425,11 @@ class IngressContext:
     security_headers: dict[str, str]
     pre_forward_overhead_ms: float
     estimated_tokens: int
+    taint_labels: list[str] | None = None
+    risk_score: float = 0.0
+    dynamic_threshold: float = 0.0
+    tool_privilege_weight: float = 0.0
+    tools_payload: list[dict[str, Any]] | None = None
 
 
 async def run_ingress_pipeline(
@@ -528,10 +585,30 @@ async def run_ingress_pipeline(
             )
 
     # 5. Four-stage prompt injection funnel (Decode -> Regex -> Semantic -> Gray-Zone Judge)
+    intent_aligner: IntentAligner | None = getattr(request.app.state, "intent_aligner", None)
+    tool_schemas = extract_tool_schemas(payload)
+    tools_payload = payload.get("tools") if isinstance(payload.get("tools"), list) else None
+    p_tools = compute_tool_privilege_weight(
+        tools_payload=tools_payload,
+        tool_schemas=tool_schemas,
+    )
+    dynamic_sem_threshold: float | None = None
+    if (cfg.enable_dynamic_threshold or intent_aligner is not None) and rule_loader is not None:
+        base_sem = rule_loader.ruleset.defaults.semantic_similarity_threshold
+        tightening = rule_loader.ruleset.intent_aligner.semantic_threshold_tightening
+        dynamic_sem_threshold = compute_dynamic_semantic_threshold(
+            base_sem,
+            p_tools,
+            tightening_factor=tightening,
+        )
+
     detector: PromptInjectionDetector | None = getattr(request.app.state, "detector", None)
     detection: DetectionResult | None = None
     if detector is not None:
-        detection = await detector.ainspect_payload(working_payload)
+        detection = await detector.ainspect_payload(
+            working_payload,
+            semantic_threshold_override=dynamic_sem_threshold,
+        )
         request.state.detection_result = detection
 
         if detection.blocked:
@@ -562,6 +639,8 @@ async def run_ingress_pipeline(
                     gateway_overhead_ms=overhead_ms,
                     estimated_tokens=est_tokens,
                     reason=detection.reason,
+                    risk_score=100.0,
+                    dynamic_threshold=dynamic_sem_threshold or 0.0,
                 ),
                 metrics=metrics,
             )
@@ -639,6 +718,8 @@ async def run_ingress_pipeline(
             working_payload.get("messages", []),
             prior_turn_risks=prior_turn_risks,
             prior_turn_texts=prior_turn_texts,
+            tool_privilege_weight=p_tools,
+            adaptive_mode=bool(cfg.enable_adaptive_risk or intent_aligner is not None),
         )
         request.state.session_guard_result = session_result
 
@@ -692,6 +773,8 @@ async def run_ingress_pipeline(
                     gateway_overhead_ms=overhead_ms,
                     estimated_tokens=est_tokens,
                     reason=session_result.reason,
+                    risk_score=session_result.cumulative_risk,
+                    dynamic_threshold=session_result.dynamic_threshold,
                 ),
                 metrics=metrics,
             )
@@ -744,26 +827,104 @@ async def run_ingress_pipeline(
                 input_pii.matched_rule_ids,
             )
 
+    # 8. Cross-tool Dynamic Taint Tracking propagation (v3.0 Step 1)
+    effective_session_id = raw_session_id or f"auto:{client_id}"
+    taint_tracker: DynamicTaintTracker | None = getattr(request.app.state, "taint_tracker", None)
+    active_taint_labels: list[str] = []
+    taint_ingress_headers: dict[str, str] = {}
+    if taint_tracker is not None:
+        if audit_db is not None and taint_tracker.get_session_state(effective_session_id) is None:
+            persisted_taint = await audit_db.get_taint_history(
+                effective_session_id,
+                max_age_seconds=cfg.session_ttl_seconds,
+            )
+            if persisted_taint:
+                taint_tracker.hydrate_from_db_records(effective_session_id, persisted_taint)
+
+        existing_taint = taint_tracker.get_session_state(effective_session_id)
+        prev_event_count = len(existing_taint.events) if existing_taint is not None else 0
+        # Count PII redactions that actually occurred inside role="tool"/"function" outputs
+        # (not in the user's own prompt, e.g. an authorized email recipient).
+        tool_pii_redacted = 0
+        if input_pii is not None and input_pii.redacted_count > 0:
+            raw_msgs = payload.get("messages", [])
+            masked_msgs = forward_payload.get("messages", [])
+            for raw_m, masked_m in zip(raw_msgs, masked_msgs, strict=False):
+                if (
+                    isinstance(raw_m, dict)
+                    and isinstance(masked_m, dict)
+                    and str(raw_m.get("role", "")).strip().lower() in ("tool", "function")
+                    and raw_m.get("content") != masked_m.get("content")
+                ):
+                    tool_pii_redacted += 1
+
+        taint_state = taint_tracker.propagate(
+            effective_session_id,
+            messages=payload.get("messages", []),
+            pii_redacted_count=tool_pii_redacted,
+            request_id=request_id,
+        )
+        active_taint_labels = sorted(taint_state.labels)
+        if active_taint_labels:
+            taint_ingress_headers["X-Gateway-Taint-Labels"] = ",".join(active_taint_labels)
+        if audit_db is not None and len(taint_state.events) > prev_event_count:
+            for new_evt in taint_state.events[prev_event_count:]:
+                background_tasks.add_task(
+                    audit_db.safe_record_taint_event,
+                    session_id=effective_session_id,
+                    request_id=request_id,
+                    event_type="source",
+                    taint_label=new_evt.label,
+                    source_tool=new_evt.source_tool,
+                    turn_index=new_evt.turn_index,
+                    action="taint",
+                    detail=new_evt.detail,
+                )
+
+    # 9. Cache first-turn user intent (lazily encoded in one batch with tool_calls on Turn 1)
+    user_intent = extract_user_intent(payload.get("messages", []))
+    if intent_aligner is not None and user_intent and (tools_payload or tool_schemas):
+        intent_aligner.record_session_intent(effective_session_id, user_intent, lazy=True)
+
+    risk_score = session_result.cumulative_risk if session_result is not None else 0.0
+    eff_dyn_threshold = (
+        session_result.dynamic_threshold
+        if session_result is not None
+        else (dynamic_sem_threshold or 0.0)
+    )
+    adaptive_headers: dict[str, str] = {}
+    if intent_aligner is not None:
+        adaptive_headers["X-Gateway-Risk-Score"] = f"{risk_score:.2f}"
+        adaptive_headers["X-Gateway-Dynamic-Threshold"] = f"{eff_dyn_threshold:.2f}"
+
     pre_forward_overhead_ms = (time.perf_counter() - gateway_start) * 1000.0
     security_headers = {
         **detection_headers(detection),
         **session_guard_headers(session_result),
         **rag_headers(rag_result),
+        **taint_ingress_headers,
+        **adaptive_headers,
         **rate_limit_headers,
     }
 
     return IngressContext(
         request_id=request_id,
         client_id=client_id,
+        session_id=effective_session_id,
         model_name=model_name,
         is_stream=is_stream,
         forward_payload=forward_payload,
-        user_intent=extract_user_intent(payload.get("messages", [])),
-        tool_schemas=extract_tool_schemas(payload),
+        user_intent=user_intent,
+        tool_schemas=tool_schemas,
         detection=detection,
         input_pii=input_pii,
         rag_sanitized_count=rag_result.sanitized_count if rag_result is not None else 0,
         security_headers=security_headers,
         pre_forward_overhead_ms=pre_forward_overhead_ms,
         estimated_tokens=est_tokens,
+        taint_labels=active_taint_labels,
+        risk_score=risk_score,
+        dynamic_threshold=eff_dyn_threshold,
+        tool_privilege_weight=p_tools,
+        tools_payload=tools_payload,
     )

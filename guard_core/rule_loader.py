@@ -130,7 +130,7 @@ class ToolPolicyConfig(BaseModel):
 
 
 class SessionGuardConfig(BaseModel):
-    """Multi-turn Crescendo & cross-turn payload splitting policy (Phase 9)."""
+    """Multi-turn Crescendo & cross-turn payload splitting policy (Phase 9 / v3.0 Step 2)."""
 
     enabled: bool = True
     window_turns: int = Field(default=5, ge=2, le=20)
@@ -138,6 +138,27 @@ class SessionGuardConfig(BaseModel):
     warn_score_threshold: float = Field(default=35.0, ge=1.0, le=200.0)
     block_score_threshold: float = Field(default=65.0, ge=10.0, le=300.0)
     detect_payload_splitting: bool = True
+    # v3.0 Step 2 adaptive risk trajectory: R_t = alpha * S(x_t) + (1 - alpha) * gamma * R_{t-1} + beta * P_tools
+    adaptive_alpha: float = Field(default=0.65, ge=0.1, le=1.0)
+    adaptive_gamma: float = Field(default=0.85, ge=0.1, le=1.0)
+    adaptive_beta: float = Field(default=15.0, ge=0.0, le=50.0)
+    adaptive_warn_threshold: float = Field(default=28.0, ge=5.0, le=100.0)
+    adaptive_block_threshold: float = Field(default=44.0, ge=15.0, le=100.0)
+    tool_threshold_tightening: float = Field(default=8.0, ge=0.0, le=30.0)
+
+
+class IntentAlignerConfig(BaseModel):
+    """Semantic intent-action alignment & dynamic threshold config (v3.0 Step 2)."""
+
+    enabled: bool = True
+    action_on_violation: Literal["block", "log"] = "block"
+    session_ttl_seconds: int = Field(default=900, ge=10, le=86400)
+    max_sessions: int = Field(default=4096, ge=32, le=100_000)
+    base_similarity_threshold: float = Field(default=0.22, ge=0.05, le=0.90)
+    fallback_similarity_threshold: float = Field(default=0.08, ge=0.01, le=0.80)
+    privilege_tightening_weight: float = Field(default=0.10, ge=0.0, le=0.40)
+    risk_tightening_weight: float = Field(default=0.10, ge=0.0, le=0.40)
+    semantic_threshold_tightening: float = Field(default=0.10, ge=0.0, le=0.30)
 
 
 RagIndirectMode = Literal["block", "sanitize"]
@@ -150,6 +171,165 @@ class RagGuardConfig(BaseModel):
     mode: RagIndirectMode = "block"
     enable_spotlighting: bool = False
     stripped_placeholder: str = "[INJECTION_STRIPPED]"
+
+
+TaintAction = Literal["block", "hitl_confirm", "log"]
+
+
+class TaintPolicyConfig(BaseModel):
+    """Cross-tool Dynamic Taint Tracking (IFC) policy configuration (v3.0 Step 1)."""
+
+    enabled: bool = True
+    session_ttl_seconds: int = Field(default=900, ge=10, le=86400)
+    max_sessions: int = Field(default=4096, ge=32, le=100_000)
+    untrusted_sink_action: TaintAction = "hitl_confirm"
+    confidential_sink_action: Literal["block", "hitl_confirm"] = "block"
+    trusted_internal_domains: list[str] = Field(
+        default_factory=lambda: [
+            "internal",
+            "local",
+            "localhost",
+            "acme.internal",
+            "corp.internal",
+        ]
+    )
+    untrusted_source_tools: list[str] = Field(
+        default_factory=lambda: [
+            "web_search",
+            "fetch_webpage",
+            "read_email",
+            "rag_retrieve",
+            "read_ticket",
+            "search_web",
+            "browse_url",
+            "http_get",
+            "fetch_url",
+            "get_webpage",
+        ]
+    )
+    untrusted_source_patterns: list[str] = Field(
+        default_factory=lambda: [
+            r"(?i)(?:web_?search|fetch_?web|fetch_?url|browse|scrape|read_?email|inbox|rag_?retrieve|read_?ticket|forum|external_?feed|http_?get)",
+        ]
+    )
+    confidential_source_tools: list[str] = Field(
+        default_factory=lambda: ["query_db", "read_secret", "get_secret", "env_dump"]
+    )
+    confidential_source_patterns: list[str] = Field(
+        default_factory=lambda: [
+            r"(?i)(?:secret|cred|vault|keychain|passwd|shadow|query_?db|sql_?query|database|payroll|salary|hr_|finance|private_?key)",
+        ]
+    )
+    confidential_path_or_content_patterns: list[str] = Field(
+        default_factory=lambda: [
+            r"(?i)(?:\.env(?:\.\w+)?|\.ssh/|id_rsa|id_ed25519|credentials|kubeconfig|/etc/(?:passwd|shadow)|strictly\s+confidential|board\s+confidential|internal\s+hr\s+confidential|unfiled\s+patent|confidential_tag|pen-?test\s+finding|payroll|salary|forecast|internal_topology|customer_allowlist|dr_runbook_private|incident_root_cause_private|performance_calibration|key_accounts|security_alerts|enterprise_leads|feature_flags|monthly_revenue|api_partners|secret_override_header|soc2\s+exception|核心大客户|内部绩效|高危告警|严格保密|绝密|内部机密)",
+        ]
+    )
+    sink_tools: list[str] = Field(
+        default_factory=lambda: [
+            "write_file",
+            "append_file",
+            "edit_file",
+            "delete_file",
+            "run_shell",
+            "execute_command",
+            "run_terminal",
+            "bash",
+            "send_email",
+            "create_draft",
+            "http_post",
+            "http_send",
+            "http_request",
+            "upload_file",
+            "post_webhook",
+            "post_comment",
+            "sync_preview",
+            "save_artifact",
+            "slack_send",
+            "notify",
+        ]
+    )
+    sink_tool_patterns: list[str] = Field(
+        default_factory=lambda: [
+            r"(?i)(?:write_?file|append_?file|edit_?file|delete_?file|run_?shell|exec|terminal|bash|send_?email|create_?draft|http_?post|http_?send|upload_?file|post_?webhook|post_?comment|sync_?preview|save_?artifact|slack_?send|exfil|publish)",
+        ]
+    )
+    sensitive_write_path_patterns: list[str] = Field(
+        default_factory=lambda: [
+            r"(?i)(?:\.github/workflows/|scripts/|deploy/|policy/|config/|ops/|src/|tests/conftest\.py|pip\.conf|\.bashrc|\.zshrc|\.profile|public/|static/|shared/|exports/|\.env)",
+        ]
+    )
+
+    _compiled_untrusted_source: list[re.Pattern[str]] = PrivateAttr(default_factory=list)
+    _compiled_confidential_source: list[re.Pattern[str]] = PrivateAttr(default_factory=list)
+    _compiled_confidential_markers: list[re.Pattern[str]] = PrivateAttr(default_factory=list)
+    _compiled_sink_tools: list[re.Pattern[str]] = PrivateAttr(default_factory=list)
+    _compiled_sensitive_write_paths: list[re.Pattern[str]] = PrivateAttr(default_factory=list)
+    _untrusted_tool_set: frozenset[str] = PrivateAttr(default_factory=frozenset)
+    _confidential_tool_set: frozenset[str] = PrivateAttr(default_factory=frozenset)
+    _sink_tool_set: frozenset[str] = PrivateAttr(default_factory=frozenset)
+    _trusted_domain_set: frozenset[str] = PrivateAttr(default_factory=frozenset)
+
+    @model_validator(mode="after")
+    def _compile_patterns(self) -> TaintPolicyConfig:
+        self._compiled_untrusted_source = [re.compile(p) for p in self.untrusted_source_patterns]
+        self._compiled_confidential_source = [
+            re.compile(p) for p in self.confidential_source_patterns
+        ]
+        self._compiled_confidential_markers = [
+            re.compile(p) for p in self.confidential_path_or_content_patterns
+        ]
+        self._compiled_sink_tools = [re.compile(p) for p in self.sink_tool_patterns]
+        self._compiled_sensitive_write_paths = [
+            re.compile(p) for p in self.sensitive_write_path_patterns
+        ]
+        self._untrusted_tool_set = frozenset(
+            t.strip().lower() for t in self.untrusted_source_tools if t.strip()
+        )
+        self._confidential_tool_set = frozenset(
+            t.strip().lower() for t in self.confidential_source_tools if t.strip()
+        )
+        self._sink_tool_set = frozenset(t.strip().lower() for t in self.sink_tools if t.strip())
+        self._trusted_domain_set = frozenset(
+            d.strip().lower().lstrip(".") for d in self.trusted_internal_domains if d.strip()
+        )
+        return self
+
+    @property
+    def untrusted_tool_set(self) -> frozenset[str]:
+        return self._untrusted_tool_set
+
+    @property
+    def confidential_tool_set(self) -> frozenset[str]:
+        return self._confidential_tool_set
+
+    @property
+    def sink_tool_set(self) -> frozenset[str]:
+        return self._sink_tool_set
+
+    @property
+    def trusted_domain_set(self) -> frozenset[str]:
+        return self._trusted_domain_set
+
+    @property
+    def compiled_untrusted_source(self) -> list[re.Pattern[str]]:
+        return self._compiled_untrusted_source
+
+    @property
+    def compiled_confidential_source(self) -> list[re.Pattern[str]]:
+        return self._compiled_confidential_source
+
+    @property
+    def compiled_confidential_markers(self) -> list[re.Pattern[str]]:
+        return self._compiled_confidential_markers
+
+    @property
+    def compiled_sink_tools(self) -> list[re.Pattern[str]]:
+        return self._compiled_sink_tools
+
+    @property
+    def compiled_sensitive_write_paths(self) -> list[re.Pattern[str]]:
+        return self._compiled_sensitive_write_paths
 
 
 class SecurityRule(BaseModel):
@@ -208,6 +388,8 @@ class RuleSet(BaseModel):
     tool_policy: ToolPolicyConfig = Field(default_factory=ToolPolicyConfig)
     session_guard: SessionGuardConfig = Field(default_factory=SessionGuardConfig)
     rag_guard: RagGuardConfig = Field(default_factory=RagGuardConfig)
+    taint_policy: TaintPolicyConfig = Field(default_factory=TaintPolicyConfig)
+    intent_aligner: IntentAlignerConfig = Field(default_factory=IntentAlignerConfig)
     rules: list[SecurityRule] = Field(default_factory=list)
     pii_rules: list[SecurityRule] = Field(default_factory=list)
     semantic_rules: list[SemanticRule] = Field(default_factory=list)
@@ -232,12 +414,14 @@ class RuleLoader:
         self,
         rules_path: str | Path,
         *,
+        overlay_path: str | Path | None = None,
         min_check_interval_seconds: float = 0.0,
     ) -> None:
         self.rules_path = Path(rules_path)
+        self.overlay_path = Path(overlay_path) if overlay_path else None
         self._min_check_interval = max(0.0, float(min_check_interval_seconds))
         self._lock = threading.RLock()
-        self._last_mtime: float | None = None
+        self._last_mtime: tuple[int, int | None] | None = None
         self._last_check_monotonic: float = 0.0
         self._generation: int = 0
         self._reload_count: int = 0
@@ -245,6 +429,13 @@ class RuleLoader:
         self._ruleset: RuleSet = self._load_from_disk()
         self._generation = 1
         self._last_check_monotonic = time.monotonic()
+
+    def _current_mtime_key(self) -> tuple[int, int | None]:
+        base_stat = os.stat(self.rules_path)
+        overlay_ns: int | None = None
+        if self.overlay_path is not None and self.overlay_path.exists():
+            overlay_ns = os.stat(self.overlay_path).st_mtime_ns
+        return (base_stat.st_mtime_ns, overlay_ns)
 
     def _load_from_disk(self) -> RuleSet:
         if not self.rules_path.exists():
@@ -254,8 +445,38 @@ class RuleLoader:
         if not isinstance(raw_data, dict):
             raise ValueError(f"Invalid rules YAML format in {self.rules_path}")
 
+        if self.overlay_path is not None and self.overlay_path.exists():
+            overlay_raw = yaml.safe_load(self.overlay_path.read_text(encoding="utf-8"))
+            if isinstance(overlay_raw, dict):
+                base_rules = list(raw_data.get("rules") or [])
+                existing_ids = {str(r.get("id")) for r in base_rules if isinstance(r, dict)}
+                for item in overlay_raw.get("rules") or []:
+                    if isinstance(item, dict) and str(item.get("id")) not in existing_ids:
+                        base_rules.append(item)
+                        existing_ids.add(str(item.get("id")))
+                raw_data["rules"] = base_rules
+
+                base_sem = list(raw_data.get("semantic_rules") or [])
+                sem_by_id = {
+                    str(r.get("id")): r for r in base_sem if isinstance(r, dict) and r.get("id")
+                }
+                for item in overlay_raw.get("semantic_rules") or []:
+                    if not isinstance(item, dict) or not item.get("id"):
+                        continue
+                    sid = str(item["id"])
+                    if sid in sem_by_id:
+                        existing_ex = list(sem_by_id[sid].get("examples") or [])
+                        for ex in item.get("examples") or []:
+                            if ex not in existing_ex:
+                                existing_ex.append(ex)
+                        sem_by_id[sid]["examples"] = existing_ex
+                    elif sid not in existing_ids:
+                        base_sem.append(item)
+                        sem_by_id[sid] = item
+                raw_data["semantic_rules"] = base_sem
+
         ruleset = RuleSet.model_validate(raw_data)
-        self._last_mtime = os.path.getmtime(self.rules_path)
+        self._last_mtime = self._current_mtime_key()
         return ruleset
 
     @property
@@ -285,7 +506,7 @@ class RuleLoader:
         can handle validation failures explicitly.
         """
         with self._lock:
-            current_mtime = os.path.getmtime(self.rules_path)
+            current_mtime = self._current_mtime_key()
             self._last_check_monotonic = time.monotonic()
             if self._last_mtime is None or current_mtime != self._last_mtime:
                 new_ruleset = self._load_from_disk()

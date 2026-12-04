@@ -29,6 +29,7 @@ from guard_core.detector import PromptInjectionDetector, deobfuscate_text
 from guard_core.pii_masker import StreamingPIIMasker
 from guard_core.rule_loader import RuleLoader
 from guard_core.session_guard import RagIndirectSanitizer
+from guard_core.taint_tracker import DynamicTaintTracker
 from guard_core.tool_guard import ToolCallGuard
 from mcp_proxy.pin_store import ToolPinStore
 from mcp_scanner.scanner import _POISONING_PATTERNS, _ZERO_WIDTH_RE
@@ -77,6 +78,8 @@ class MCPSecurityProxyEngine:
         tool_guard: ToolCallGuard | None = None,
         pii_masker: StreamingPIIMasker | None = None,
         rag_sanitizer: RagIndirectSanitizer | None = None,
+        taint_tracker: DynamicTaintTracker | None = None,
+        enable_taint_tracking: bool = True,
         auto_pin_new: bool = True,
         sanitize_tool_outputs: bool = True,
         mask_output_pii: bool = True,
@@ -92,6 +95,11 @@ class MCPSecurityProxyEngine:
 
         self._rule_loader = rule_loader
         self.tool_guard = tool_guard or ToolCallGuard(rule_loader=rule_loader)
+        self.taint_tracker: DynamicTaintTracker | None = (
+            taint_tracker
+            if taint_tracker is not None
+            else (DynamicTaintTracker(rule_loader=rule_loader) if enable_taint_tracking else None)
+        )
         self.pii_masker = pii_masker or (
             StreamingPIIMasker(rule_loader=rule_loader) if rule_loader is not None else None
         )
@@ -103,7 +111,7 @@ class MCPSecurityProxyEngine:
         else:
             self.rag_sanitizer = None
 
-        self._pending_requests: dict[str, tuple[str, str]] = {}
+        self._pending_requests: dict[str, tuple[str, str, str]] = {}
         self.events: deque[MCPSecurityEvent] = deque(maxlen=max(10, int(max_events)))
 
     def _record_event(
@@ -150,6 +158,12 @@ class MCPSecurityProxyEngine:
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
 
         tool_name = str(params.get("name") or "") if method == "tools/call" else ""
+        raw_call_args = params.get("arguments") if method == "tools/call" else None
+        call_args_str = (
+            raw_call_args
+            if isinstance(raw_call_args, str)
+            else (json.dumps(raw_call_args, ensure_ascii=False) if raw_call_args else "")
+        )
         key = self._req_key(msg_id)
         if key is not None and method:
             if (
@@ -158,7 +172,7 @@ class MCPSecurityProxyEngine:
             ):
                 oldest_key = next(iter(self._pending_requests))
                 del self._pending_requests[oldest_key]
-            self._pending_requests[key] = (method, tool_name)
+            self._pending_requests[key] = (method, tool_name, call_args_str)
 
         if method != "tools/call":
             return msg, None
@@ -168,9 +182,13 @@ class MCPSecurityProxyEngine:
             arguments = {}
 
         user_intent = ""
+        session_id = self.server_id
         meta = params.get("_meta")
-        if isinstance(meta, dict) and isinstance(meta.get("user_intent"), str):
-            user_intent = meta["user_intent"]
+        if isinstance(meta, dict):
+            if isinstance(meta.get("user_intent"), str):
+                user_intent = meta["user_intent"]
+            if isinstance(meta.get("session_id"), str) and meta["session_id"].strip():
+                session_id = meta["session_id"].strip()
 
         decision = self.tool_guard.inspect_tool_calls(
             [
@@ -217,12 +235,55 @@ class MCPSecurityProxyEngine:
             }
             return None, error_resp
 
+        # Cross-tool Dynamic Taint IFC sink evaluation (v3.0 Step 1)
+        if self.taint_tracker is not None:
+            taint_dec = self.taint_tracker.evaluate_sink(
+                session_id,
+                tool_name,
+                arguments,
+                user_intent=user_intent,
+                tool_call_id=str(msg_id or "mcp_call"),
+            )
+            if taint_dec.blocked:
+                self._record_event(
+                    direction="client_to_server",
+                    method="tools/call",
+                    action=taint_dec.action,
+                    rule_ids=taint_dec.matched_rule_ids,
+                    tool_name=tool_name,
+                    reason=taint_dec.reason,
+                )
+                if key is not None:
+                    self._pending_requests.pop(key, None)
+
+                taint_err: dict[str, Any] = {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "error": {
+                        "code": -32001,
+                        "message": f"Blocked by MCP Dynamic Taint Guard: {taint_dec.reason}",
+                        "data": {
+                            "tool_name": tool_name,
+                            "action": taint_dec.action,
+                            "requires_hitl": taint_dec.requires_hitl,
+                            "rule_ids": taint_dec.matched_rule_ids,
+                            "risk_level": taint_dec.risk_level,
+                            "taint_labels": taint_dec.active_labels,
+                            "taint_chain": taint_dec.taint_chain,
+                            "server_id": self.server_id,
+                        },
+                    },
+                }
+                return None, taint_err
+
         return msg, None
 
     def inspect_server_message(self, msg: dict[str, Any]) -> dict[str, Any]:
         """Inspect & sanitize a server -> client JSON-RPC response."""
         key = self._req_key(msg.get("id"))
-        method, tool_name = self._pending_requests.pop(key, ("", "")) if key is not None else ("", "")
+        method, tool_name, call_args_str = (
+            self._pending_requests.pop(key, ("", "", "")) if key is not None else ("", "", "")
+        )
 
         result = msg.get("result")
         if not isinstance(result, dict):
@@ -234,7 +295,9 @@ class MCPSecurityProxyEngine:
 
         # Detect tools/call response (either correlated or structurally by result.content)
         if method == "tools/call" or (not method and isinstance(result.get("content"), list)):
-            return self._guard_tools_call_result(msg, tool_name=tool_name)
+            return self._guard_tools_call_result(
+                msg, tool_name=tool_name, tool_args=call_args_str
+            )
 
         return msg
 
@@ -301,6 +364,7 @@ class MCPSecurityProxyEngine:
         msg: dict[str, Any],
         *,
         tool_name: str = "",
+        tool_args: str = "",
     ) -> dict[str, Any]:
         result = msg.get("result")
         if not isinstance(result, dict) or not isinstance(result.get("content"), list):
@@ -308,6 +372,8 @@ class MCPSecurityProxyEngine:
 
         content_items = result["content"]
         updated: dict[str, Any] | None = None
+        raw_texts_for_taint: list[str] = []
+        total_pii_redacted = 0
 
         for idx, item in enumerate(content_items):
             if not isinstance(item, dict) or item.get("type") != "text":
@@ -316,6 +382,7 @@ class MCPSecurityProxyEngine:
             if not isinstance(text, str) or not text:
                 continue
 
+            raw_texts_for_taint.append(text)
             working = text
             item_changed = False
 
@@ -341,6 +408,7 @@ class MCPSecurityProxyEngine:
             if self.mask_output_pii and self.pii_masker is not None:
                 pii_res = self.pii_masker.mask_text(working, use_presidio=False)
                 if pii_res.redacted_count > 0:
+                    total_pii_redacted += pii_res.redacted_count
                     working = pii_res.text
                     item_changed = True
                     self._record_event(
@@ -356,5 +424,25 @@ class MCPSecurityProxyEngine:
                 if updated is None:
                     updated = copy.deepcopy(msg)
                 updated["result"]["content"][idx]["text"] = working
+
+        # 3. Record dynamic taint labels from tool result (v3.0 Step 1)
+        if self.taint_tracker is not None and (tool_name or raw_texts_for_taint):
+            combined_out = "\n".join(raw_texts_for_taint)
+            injected = self.taint_tracker.on_tool_result(
+                self.server_id,
+                tool_name or "unknown_mcp_tool",
+                combined_out,
+                tool_args=tool_args,
+                pii_redacted_count=total_pii_redacted,
+            )
+            if injected:
+                self._record_event(
+                    direction="server_to_client",
+                    method="tools/call",
+                    action="taint",
+                    rule_ids=[evt.label for evt in injected],
+                    tool_name=tool_name,
+                    reason=f"Injected taint label(s) {', '.join(e.label for e in injected)} from MCP tool result.",
+                )
 
         return updated if updated is not None else msg

@@ -26,10 +26,12 @@ from guard_core.detector import (
     OpenAICompatibleJudgeBackend,
     PromptInjectionDetector,
 )
+from guard_core.intent_aligner import IntentAligner
 from guard_core.pii_masker import PresidioBackend, StreamingPIIMasker
 from guard_core.rate_limiter import RateLimiter
 from guard_core.rule_loader import RuleLoader
 from guard_core.session_guard import RagIndirectSanitizer, SessionGuard
+from guard_core.taint_tracker import DynamicTaintTracker
 from guard_core.tool_guard import ToolCallGuard
 
 
@@ -40,7 +42,7 @@ def _resolve_package_version() -> str:
         return "2.1.0"
 
 
-GATEWAY_VERSION = "2.1.0"
+GATEWAY_VERSION = "3.0.0"
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset(
     {"127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1", "testclient"}
@@ -104,6 +106,8 @@ def create_app(
     tool_guard: ToolCallGuard | None = None,
     session_guard: SessionGuard | None = None,
     rag_sanitizer: RagIndirectSanitizer | None = None,
+    taint_tracker: DynamicTaintTracker | None = None,
+    intent_aligner: IntentAligner | None = None,
     judge_backend: JudgeBackend | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI gateway application.
@@ -120,6 +124,9 @@ def create_app(
         app.state.metrics = MetricsRegistry()
         loader = RuleLoader(
             cfg.rules_file_path,
+            overlay_path=(
+                cfg.distilled_rules_file_path if cfg.enable_distilled_rules else None
+            ),
             min_check_interval_seconds=cfg.rules_reload_interval_seconds,
         )
         app.state.rule_loader = loader
@@ -158,7 +165,7 @@ def create_app(
         resolved_embedding_backend = embedding_backend
         if (
             resolved_embedding_backend is None
-            and cfg.enable_semantic_detection
+            and (cfg.enable_semantic_detection or cfg.enable_intent_aligner)
             and cfg.embedding_backend_type.strip().lower() == "onnx"
             and cfg.onnx_model_path
             and cfg.onnx_tokenizer_path
@@ -182,28 +189,33 @@ def create_app(
                     pii_masker=app.state.pii_masker,
                 )
 
-        app.state.detector = detector or PromptInjectionDetector(
-            rule_loader=loader,
-            enable_semantic=cfg.enable_semantic_detection,
-            embedding_model_name=cfg.embedding_model_name,
-            embedding_backend=resolved_embedding_backend,
-            auto_reload_on_inspect=True,
-            enable_stage4_judge=cfg.enable_stage4_judge,
-            judge_backend=resolved_judge_backend,
-            judge_gray_zone_low=cfg.judge_gray_zone_low,
-            judge_gray_zone_high=cfg.judge_gray_zone_high,
-            judge_min_confidence=cfg.judge_min_confidence,
-            judge_fail_closed=cfg.judge_fail_closed,
-        )
+        if detector is not None:
+            app.state.detector = detector
+        elif cfg.enable_injection_detector:
+            app.state.detector = PromptInjectionDetector(
+                rule_loader=loader,
+                enable_semantic=cfg.enable_semantic_detection,
+                embedding_model_name=cfg.embedding_model_name,
+                embedding_backend=resolved_embedding_backend,
+                auto_reload_on_inspect=True,
+                enable_stage4_judge=cfg.enable_stage4_judge,
+                judge_backend=resolved_judge_backend,
+                judge_gray_zone_low=cfg.judge_gray_zone_low,
+                judge_gray_zone_high=cfg.judge_gray_zone_high,
+                judge_min_confidence=cfg.judge_min_confidence,
+                judge_fail_closed=cfg.judge_fail_closed,
+            )
+        else:
+            app.state.detector = None
 
         if tool_guard is not None:
             app.state.tool_guard = tool_guard
         elif cfg.enable_tool_guard:
             app.state.tool_guard = ToolCallGuard(
                 rule_loader=loader,
-                embedding_backend=embedding_backend,
+                embedding_backend=resolved_embedding_backend,
                 enable_semantic_alignment=bool(
-                    cfg.enable_semantic_detection and embedding_backend is not None
+                    cfg.enable_semantic_detection and resolved_embedding_backend is not None
                 ),
             )
         else:
@@ -215,17 +227,37 @@ def create_app(
             app.state.session_guard = SessionGuard(
                 rule_loader=loader,
                 detector=app.state.detector,
+                adaptive_mode=bool(cfg.enable_adaptive_risk or cfg.enable_intent_aligner),
             )
         else:
             app.state.session_guard = None
 
         if rag_sanitizer is not None:
             app.state.rag_sanitizer = rag_sanitizer
-        else:
+        elif cfg.enable_rag_sanitizer:
             app.state.rag_sanitizer = RagIndirectSanitizer(
                 rule_loader=loader,
                 detector=app.state.detector,
             )
+        else:
+            app.state.rag_sanitizer = None
+
+        if taint_tracker is not None:
+            app.state.taint_tracker = taint_tracker
+        elif cfg.enable_taint_tracker:
+            app.state.taint_tracker = DynamicTaintTracker(rule_loader=loader)
+        else:
+            app.state.taint_tracker = None
+
+        if intent_aligner is not None:
+            app.state.intent_aligner = intent_aligner
+        elif cfg.enable_intent_aligner:
+            app.state.intent_aligner = IntentAligner(
+                rule_loader=loader,
+                embedding_backend=resolved_embedding_backend,
+            )
+        else:
+            app.state.intent_aligner = None
 
         if rate_limiter is not None:
             app.state.rate_limiter = rate_limiter
@@ -290,6 +322,7 @@ def create_app(
         active_masker: StreamingPIIMasker | None = getattr(app.state, "pii_masker", None)
         active_tool_guard: ToolCallGuard | None = getattr(app.state, "tool_guard", None)
         active_session_guard: SessionGuard | None = getattr(app.state, "session_guard", None)
+        active_rag_sanitizer: RagIndirectSanitizer | None = getattr(app.state, "rag_sanitizer", None)
         active_limiter: RateLimiter | None = getattr(app.state, "rate_limiter", None)
         active_audit: AuditDatabase | None = getattr(app.state, "audit_db", None)
         ruleset = loader.ruleset if loader is not None else None
@@ -298,6 +331,12 @@ def create_app(
             if "rag_indirect_mode" in cfg.model_fields_set or ruleset is None
             else ruleset.rag_guard.mode
         )
+        distilled_rules_count = (
+            sum(1 for r in ruleset.rules if r.id.startswith("DIST-"))
+            + sum(1 for r in ruleset.semantic_rules if r.id.startswith("SEM-DIST-"))
+            if ruleset is not None
+            else 0
+        )
         return {
             "status": "ok",
             "version": app.version,
@@ -305,6 +344,8 @@ def create_app(
             "rules_loaded": len(ruleset.rules) if ruleset else 0,
             "pii_rules_loaded": len(ruleset.pii_rules) if ruleset else 0,
             "semantic_rules_loaded": len(ruleset.semantic_rules) if ruleset else 0,
+            "distilled_rules_count": distilled_rules_count,
+            "injection_detector_enabled": active_detector is not None,
             "semantic_detection_enabled": (
                 active_detector.semantic_enabled if active_detector is not None else False
             ),
@@ -315,7 +356,19 @@ def create_app(
             "pii_masking_enabled": active_masker is not None,
             "tool_guard_enabled": active_tool_guard is not None,
             "session_guard_enabled": active_session_guard is not None,
+            "rag_sanitizer_enabled": active_rag_sanitizer is not None,
             "rag_indirect_mode": effective_rag_mode,
+            "dynamic_threshold_enabled": bool(
+                cfg.enable_dynamic_threshold
+                or getattr(app.state, "intent_aligner", None) is not None
+            ),
+            "adaptive_risk_enabled": bool(
+                cfg.enable_adaptive_risk
+                or getattr(app.state, "intent_aligner", None) is not None
+            ),
+            "taint_tracker_enabled": getattr(app.state, "taint_tracker", None) is not None,
+            "intent_aligner_enabled": getattr(app.state, "intent_aligner", None) is not None,
+            "distilled_rules_enabled": cfg.enable_distilled_rules,
             "presidio_enabled": (
                 active_masker.presidio_enabled if active_masker is not None else False
             ),
@@ -359,6 +412,27 @@ def create_app(
         if active_audit is None:
             return {"enabled": False, "summary": {}}
         return {"enabled": True, "summary": await active_audit.get_summary()}
+
+    @app.get("/v1/audit/taint", tags=["Audit"], response_model=None)
+    async def list_taint_events(
+        request: Request,
+        limit: int = Query(default=30, ge=1, le=200),
+        blocked_only: bool = Query(default=False),
+        session_id: str | None = Query(default=None),
+    ) -> Response | dict[str, object]:
+        auth_err = _check_admin_auth(request, cfg)
+        if auth_err is not None:
+            return auth_err
+
+        active_audit: AuditDatabase | None = getattr(app.state, "audit_db", None)
+        if active_audit is None:
+            return {"enabled": False, "count": 0, "items": []}
+        items = await active_audit.query_recent_taint_events(
+            limit=limit,
+            session_id=session_id,
+            blocked_only=blocked_only,
+        )
+        return {"enabled": True, "count": len(items), "items": items}
 
     @app.get("/metrics", tags=["Observability"], response_model=None)
     async def prometheus_metrics(request: Request) -> Response:
