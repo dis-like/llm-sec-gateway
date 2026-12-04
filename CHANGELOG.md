@@ -2,6 +2,16 @@
 
 All notable changes to `llm-sec-gateway` are documented in this file.
 
+## [3.1.0] - 2026-12-04
+
+### Added & Improved
+- **Production Defaults & Deployment Parity**: Enabled `enable_taint_tracker`, `enable_intent_aligner`, `enable_dynamic_threshold`, `enable_adaptive_risk`, and `enable_distilled_rules` by default in `GatewaySettings`, `.env.example`, and `docker-compose.yml`; added `AgentSec-240` + `v2` regression gates to GitHub Actions CI and packaged `agentsec_240.jsonl` in wheel metadata.
+- **Real One-Time HITL Approval Closed Loop (`TAINT-001`)**: Added bounded TTL cryptographic HITL approval tickets (`GET /v1/guard/hitl/pending`, `POST /v1/guard/hitl/approve`, `POST /v1/guard/hitl/reject`, `X-Gateway-HITL-Token`, and interactive **Approve Once / Reject** UI in `/dashboard`).
+- **Taint Lineage & Storage Hardening**: Prioritized `DynamicTaintTracker` ahead of `IntentAligner` on egress so `TAINT-001`/`TAINT-002` chains are never masked; added `taint_events` pruning to `AuditDatabase.prune_to_max_rows()`, persisted SSE streaming taint violations to SQLite, added full restart provenance hydration (`provenance_json`), and hardened bare-host CLI & cloud-metadata SSRF (`169.254.169.254`) sink detection.
+- **Async Non-Blocking & Topic-Shift-Resilient `IntentAligner`**: Added `aevaluate_tool_calls` / `aguard_response_payload` (`asyncio.to_thread`) so ONNX inference never blocks the FastAPI event loop, plus dual-intent vector alignment (`max(cos(v_first, a), cos(v_latest, a))` strictly across `role="user"`) to eliminate false positives on legitimate multi-turn topic shifts.
+- **Full v3.1 Dry-Run Playground (`POST /v1/guard/inspect`)**: Integrated adaptive `SessionGuard`, `DynamicTaintTracker`, and `IntentAligner` into `/v1/guard/inspect` with ephemeral dry-run session cleanup.
+- **Algorithmic De-obfuscation & Local Gray-Zone Classifier (`LocalClassifierJudgeBackend`)**: Added Stage 1 mixed-script Cyrillic/Greek homoglyph skeleton normalization (0% FP on pure Russian/Greek), 3-layer Base64 & chained `URL -> Hex -> Base64` (`key=B64`) unwrapping, generalized structural smuggling rules, and lazy-loaded `LocalClassifierJudgeBackend` for Stage 4 `[0.45, 0.65)` gray-zone routing.
+
 ## [3.0.0] - 2026-12-04
 
 ### Added

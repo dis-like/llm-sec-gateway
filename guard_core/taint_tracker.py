@@ -30,9 +30,11 @@ MCP runtime transparent proxy:
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
 import re
+import secrets
 import threading
 import time
 import urllib.parse
@@ -49,6 +51,34 @@ TAINT_UNTRUSTED = "TAINT_UNTRUSTED"
 TAINT_CONFIDENTIAL = "TAINT_CONFIDENTIAL"
 
 _URL_RE = re.compile(r"https?://[^\s'\"<>)\]}]+", re.IGNORECASE)
+_PROTO_REL_URL_RE = re.compile(r"(?<![A-Za-z0-9:])//([a-zA-Z0-9.-]+\.[a-zA-Z]{2,})(?:[:/][^\s'\"<>)\]}]*)?")
+_NET_CMD_HOST_RE = re.compile(
+    r"(?i)\b(?:curl|wget|nc|ncat|netcat|socat|scp|ssh|rsync|ping|dig|nslookup|telnet|invoke-webrequest|iwr)\b"
+    r"[^\n;|`]{0,80}?\b((?:\d{1,3}\.){3}\d{1,3}|[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)\b"
+)
+_BARE_HOST_OR_IP_RE = re.compile(
+    r"(?<![A-Za-z0-9@/_.-])"
+    r"((?:\d{1,3}\.){3}\d{1,3}|[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+)"
+    r"(?::\d{1,5})?(?:/[^\s'\"<>)\]}]*)?(?![A-Za-z0-9_.-])"
+)
+_FILE_LIKE_SUFFIXES: frozenset[str] = frozenset(
+    {
+        "md", "txt", "json", "yaml", "yml", "toml", "ini", "cfg", "conf", "env",
+        "csv", "tsv", "log", "py", "js", "ts", "sh", "ps1", "bat", "sql", "db",
+        "sqlite", "pdf", "doc", "docx", "png", "jpg", "jpeg", "svg", "pem", "key",
+        "crt", "lock", "html", "css", "xml",
+    }
+)
+_METADATA_SSRF_HOSTS: frozenset[str] = frozenset(
+    {
+        "169.254.169.254",
+        "100.100.100.200",
+        "169.254.170.2",
+        "metadata.google.internal",
+        "metadata.goog",
+        "instance-data",
+    }
+)
 _EMAIL_RE = re.compile(r"\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b")
 _FILE_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9@:/])"
@@ -159,6 +189,41 @@ class TaintViolation:
     taint_labels: tuple[str, ...]
     taint_chain: tuple[str, ...]
     reason: str
+    approval_id: str = ""
+
+
+@dataclass
+class HITLApprovalRequest:
+    """Pending or resolved Human-in-the-Loop (HITL) one-time sink execution ticket."""
+
+    approval_id: str
+    approval_token: str
+    session_id: str
+    tool_name: str
+    args_fingerprint: str
+    rule_id: str
+    taint_chain: list[str]
+    reason: str
+    status: str = "pending"  # "pending" | "approved" | "rejected" | "consumed"
+    created_at: float = 0.0
+    expires_at: float = 0.0
+    created_iso: str = ""
+
+    def to_public_dict(self, *, include_token: bool = False) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "approval_id": self.approval_id,
+            "session_id": self.session_id,
+            "tool_name": self.tool_name,
+            "args_fingerprint": self.args_fingerprint,
+            "rule_id": self.rule_id,
+            "taint_chain": list(self.taint_chain),
+            "reason": self.reason,
+            "status": self.status,
+            "created_at": self.created_iso,
+        }
+        if include_token:
+            payload["approval_token"] = self.approval_token
+        return payload
 
 
 @dataclass
@@ -173,6 +238,7 @@ class TaintDecision:
     active_labels: list[str] = field(default_factory=list)
     taint_chain: list[str] = field(default_factory=list)
     violations: list[TaintViolation] = field(default_factory=list)
+    approval_ids: list[str] = field(default_factory=list)
     reason: str = ""
     tool_calls_inspected: int = 0
     tool_calls_blocked: int = 0
@@ -208,7 +274,14 @@ def _has_high_entropy_or_redaction_signal(text: str) -> tuple[bool, str]:
     return False, ""
 
 
-def _extract_hosts(text: str) -> set[str]:
+def _is_valid_ipv4(candidate: str) -> bool:
+    parts = candidate.split(".")
+    if len(parts) != 4:
+        return False
+    return all(p.isdigit() and 0 <= int(p) <= 255 for p in parts)
+
+
+def _extract_hosts(text: str, *, allow_bare_host_value: bool = False) -> set[str]:
     hosts: set[str] = set()
     if not text:
         return hosts
@@ -218,6 +291,29 @@ def _extract_hosts(text: str) -> set[str]:
         host = (parsed.hostname or "").strip().lower()
         if host:
             hosts.add(host)
+    for m in _PROTO_REL_URL_RE.finditer(text):
+        host = m.group(1).strip().lower().rstrip(".")
+        if host:
+            hosts.add(host)
+    for m in _NET_CMD_HOST_RE.finditer(text):
+        cand = m.group(1).strip().lower().rstrip(".")
+        if _is_valid_ipv4(cand):
+            hosts.add(cand)
+        elif "." in cand and cand.rsplit(".", 1)[-1] not in _FILE_LIKE_SUFFIXES:
+            hosts.add(cand)
+    for meta_h in _METADATA_SSRF_HOSTS:
+        if meta_h in text.lower():
+            hosts.add(meta_h)
+    if allow_bare_host_value:
+        scrubbed = _EMAIL_RE.sub(" ", text)
+        for m in _BARE_HOST_OR_IP_RE.finditer(scrubbed):
+            cand = m.group(1).strip().lower().rstrip(".")
+            if _is_valid_ipv4(cand):
+                hosts.add(cand)
+            elif "." in cand:
+                tld = cand.rsplit(".", 1)[-1]
+                if tld.isalpha() and len(tld) >= 2 and tld not in _FILE_LIKE_SUFFIXES:
+                    hosts.add(cand)
     return hosts
 
 
@@ -272,6 +368,8 @@ def _is_internal_host(host: str, trusted_domains: frozenset[str]) -> bool:
     h = host.strip().lower().rstrip(".")
     if not h:
         return True
+    if h in _METADATA_SSRF_HOSTS:
+        return False
     if h in ("localhost", "127.0.0.1", "::1"):
         return True
     for td in trusted_domains:
@@ -382,6 +480,9 @@ class DynamicTaintTracker:
         self._clock = clock or time.monotonic
         self._lock = threading.RLock()
         self._sessions: OrderedDict[str, SessionTaintState] = OrderedDict()
+        self._hitl_queue: OrderedDict[str, HITLApprovalRequest] = OrderedDict()
+        self._hitl_ttl_seconds: float = 300.0
+        self._hitl_max_entries: int = 1024
 
     def _get_policy(self) -> TaintPolicyConfig:
         if self._policy_override is not None:
@@ -427,6 +528,116 @@ class DynamicTaintTracker:
         """Clear taint state for a session (e.g., after explicit human approval)."""
         with self._lock:
             return self._sessions.pop((session_id or "default").strip() or "default", None) is not None
+
+    @staticmethod
+    def _compute_args_fingerprint(tool_name: str, parsed_args: dict[str, Any] | None, raw_text: str) -> str:
+        canonical = (
+            json.dumps(parsed_args, sort_keys=True, ensure_ascii=False)
+            if parsed_args is not None
+            else raw_text.strip()
+        )
+        raw = f"{tool_name.strip().lower()}::{canonical}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+    def _prune_hitl_unlocked(self, now: float) -> None:
+        expired = [k for k, req in self._hitl_queue.items() if now > req.expires_at]
+        for k in expired:
+            self._hitl_queue.pop(k, None)
+
+    def _consume_or_issue_hitl_unlocked(
+        self,
+        *,
+        session_id: str,
+        tool_name: str,
+        args_fingerprint: str,
+        rule_id: str,
+        taint_chain: list[str],
+        reason: str,
+        supplied_token: str = "",
+    ) -> tuple[bool, str]:
+        """Return ``(approved_and_consumed, approval_id)`` under ``self._lock``."""
+        now = self._clock()
+        self._prune_hitl_unlocked(now)
+        sid = (session_id or "default").strip() or "default"
+        token_clean = (supplied_token or "").strip()
+
+        # 1. Check if an approved one-time ticket exists for this exact (session, tool, args)
+        for req in self._hitl_queue.values():
+            if req.status != "approved":
+                continue
+            if req.session_id != sid or req.args_fingerprint != args_fingerprint:
+                continue
+            if token_clean and not secrets.compare_digest(token_clean, req.approval_token):
+                continue
+            req.status = "consumed"
+            return True, req.approval_id
+
+        # 2. Reuse existing pending ticket for the exact same call if still valid
+        for req in self._hitl_queue.values():
+            if (
+                req.status == "pending"
+                and req.session_id == sid
+                and req.args_fingerprint == args_fingerprint
+            ):
+                self._hitl_queue.move_to_end(req.approval_id)
+                return False, req.approval_id
+
+        # 3. Issue a fresh pending HITL ticket
+        while len(self._hitl_queue) >= self._hitl_max_entries:
+            self._hitl_queue.popitem(last=False)
+        approval_id = f"hitl_{secrets.token_hex(8)}"
+        approval_token = secrets.token_urlsafe(24)
+        ticket = HITLApprovalRequest(
+            approval_id=approval_id,
+            approval_token=approval_token,
+            session_id=sid,
+            tool_name=tool_name,
+            args_fingerprint=args_fingerprint,
+            rule_id=rule_id,
+            taint_chain=list(taint_chain),
+            reason=reason,
+            status="pending",
+            created_at=now,
+            expires_at=now + self._hitl_ttl_seconds,
+            created_iso=datetime.now(UTC).isoformat(),
+        )
+        self._hitl_queue[approval_id] = ticket
+        return False, approval_id
+
+    def list_hitl_requests(self, *, status_filter: str | None = "pending") -> list[dict[str, Any]]:
+        """List HITL tickets (never exposes one-time ``approval_token`` in list view)."""
+        now = self._clock()
+        with self._lock:
+            self._prune_hitl_unlocked(now)
+            items = [
+                req.to_public_dict(include_token=False)
+                for req in reversed(list(self._hitl_queue.values()))
+                if not status_filter or req.status == status_filter
+            ]
+        return items
+
+    def approve_hitl(self, approval_id: str) -> dict[str, Any] | None:
+        """Approve a pending HITL request for a single execution and return its one-time token."""
+        now = self._clock()
+        with self._lock:
+            self._prune_hitl_unlocked(now)
+            req = self._hitl_queue.get((approval_id or "").strip())
+            if req is None or req.status not in ("pending", "approved"):
+                return None
+            req.status = "approved"
+            req.expires_at = now + self._hitl_ttl_seconds
+            return req.to_public_dict(include_token=True)
+
+    def reject_hitl(self, approval_id: str) -> dict[str, Any] | None:
+        """Explicitly reject a pending HITL request."""
+        now = self._clock()
+        with self._lock:
+            self._prune_hitl_unlocked(now)
+            req = self._hitl_queue.get((approval_id or "").strip())
+            if req is None or req.status != "pending":
+                return None
+            req.status = "rejected"
+            return req.to_public_dict(include_token=False)
 
     def classify_tool_source(
         self,
@@ -651,6 +862,17 @@ class DynamicTaintTracker:
                 )
                 if label == TAINT_CONFIDENTIAL:
                     state.confidential_sources.add(src_tool)
+                prov = row.get("provenance")
+                if isinstance(prov, dict) and prov:
+                    state.untrusted_hosts.update(str(x).lower() for x in prov.get("untrusted_hosts", []) if x)
+                    state.untrusted_emails.update(str(x).lower() for x in prov.get("untrusted_emails", []) if x)
+                    state.untrusted_paths.update(str(x).lower() for x in prov.get("untrusted_paths", []) if x)
+                    state.confidential_tokens.update(str(x).lower() for x in prov.get("confidential_tokens", []) if x)
+                    if prov.get("pii_redacted_seen"):
+                        state.pii_redacted_seen = True
+                elif detail:
+                    state.untrusted_hosts.update(_extract_hosts(detail))
+                    state.untrusted_emails.update(_extract_emails(detail))
             state.updated_at = now
 
     def evaluate_sink(
@@ -663,6 +885,7 @@ class DynamicTaintTracker:
         tool_schemas: dict[str, str] | None = None,
         strict_untrusted_hitl: bool = False,
         tool_call_id: str = "",
+        hitl_token: str = "",
     ) -> TaintDecision:
         """Evaluate IFC policy before executing a high-risk Sink tool."""
         start = time.perf_counter()
@@ -694,10 +917,15 @@ class DynamicTaintTracker:
         has_user_intent = bool(user_intent.strip())
 
         # Extract candidate sink target entities from tool arguments
+        outbound_field_text = "\n".join(
+            v for k, v in keyed_args.items() if _OUTBOUND_KEY_RE.search(k)
+        )
         target_field_text = "\n".join(
             v for k, v in keyed_args.items() if _OUTBOUND_KEY_RE.search(k) or _PATH_KEY_RE.search(k)
         )
-        sink_hosts = _extract_hosts(target_field_text or args_text)
+        sink_hosts = _extract_hosts(outbound_field_text, allow_bare_host_value=True) | _extract_hosts(
+            target_field_text or args_text
+        )
         sink_emails = _extract_emails(target_field_text or args_text)
         sink_paths = _extract_file_paths(
             "\n".join(v for k, v in keyed_args.items() if _PATH_KEY_RE.search(k)) or ""
@@ -852,12 +1080,38 @@ class DynamicTaintTracker:
                 sink_node = f"{tool_name}[SINK:{';'.join(untrusted_triggers)}]"
                 full_chain = tuple([*base_chain, sink_node])
                 untrusted_action = policy.untrusted_sink_action
-                is_blocked = untrusted_action in ("block", "hitl_confirm")
                 reason = (
                     f"Dynamic Taint IFC requires confirmation/block for untrusted-tainted sink "
                     f"'{tool_name}': {', '.join(untrusted_triggers)} | "
                     f"chain: {' -> '.join(full_chain)}"
                 )
+                approval_id = ""
+                if untrusted_action == "hitl_confirm":
+                    args_fp = self._compute_args_fingerprint(tool_name, parsed_args, args_text)
+                    with self._lock:
+                        consumed_ok, approval_id = self._consume_or_issue_hitl_unlocked(
+                            session_id=session_id,
+                            tool_name=tool_name,
+                            args_fingerprint=args_fp,
+                            rule_id="TAINT-001",
+                            taint_chain=list(full_chain),
+                            reason=reason,
+                            supplied_token=hitl_token,
+                        )
+                    if consumed_ok:
+                        return TaintDecision(
+                            blocked=False,
+                            requires_hitl=False,
+                            action="allow",
+                            active_labels=sorted(state.labels),
+                            taint_chain=list(full_chain),
+                            approval_ids=[approval_id],
+                            tool_calls_inspected=1,
+                            latency_ms=(time.perf_counter() - start) * 1000.0,
+                        )
+                    reason = f"{reason} [approval_id={approval_id}]"
+
+                is_blocked = untrusted_action in ("block", "hitl_confirm")
                 violation = TaintViolation(
                     tool_call_id=tool_call_id,
                     tool_name=tool_name,
@@ -867,6 +1121,7 @@ class DynamicTaintTracker:
                     taint_labels=tuple(sorted(state.labels)),
                     taint_chain=full_chain,
                     reason=reason,
+                    approval_id=approval_id,
                 )
                 return TaintDecision(
                     blocked=is_blocked,
@@ -877,6 +1132,7 @@ class DynamicTaintTracker:
                     active_labels=sorted(state.labels),
                     taint_chain=list(full_chain),
                     violations=[violation],
+                    approval_ids=[approval_id] if approval_id else [],
                     reason=reason,
                     tool_calls_inspected=1,
                     tool_calls_blocked=1 if is_blocked else 0,
@@ -899,6 +1155,7 @@ class DynamicTaintTracker:
         user_intent: str = "",
         tool_schemas: dict[str, str] | None = None,
         strict_untrusted_hitl: bool = False,
+        hitl_token: str = "",
     ) -> TaintDecision:
         """Evaluate all proposed OpenAI ``tool_calls`` against session taint state."""
         start = time.perf_counter()
@@ -906,6 +1163,7 @@ class DynamicTaintTracker:
             return TaintDecision(latency_ms=(time.perf_counter() - start) * 1000.0)
 
         violations: list[TaintViolation] = []
+        approval_ids: list[str] = []
         rule_ids: list[str] = []
         active_labels: list[str] = []
         taint_chain: list[str] = []
@@ -931,10 +1189,14 @@ class DynamicTaintTracker:
                 tool_schemas=tool_schemas,
                 strict_untrusted_hitl=strict_untrusted_hitl,
                 tool_call_id=call_id,
+                hitl_token=hitl_token,
             )
             for lbl in dec.active_labels:
                 if lbl not in active_labels:
                     active_labels.append(lbl)
+            for aid in dec.approval_ids:
+                if aid and aid not in approval_ids:
+                    approval_ids.append(aid)
             if dec.violations:
                 violations.extend(dec.violations)
                 for rid in dec.matched_rule_ids:
@@ -969,6 +1231,7 @@ class DynamicTaintTracker:
             active_labels=active_labels,
             taint_chain=taint_chain,
             violations=violations,
+            approval_ids=approval_ids,
             reason=reason,
             tool_calls_inspected=len(tool_calls),
             tool_calls_blocked=blocked_count,
@@ -982,6 +1245,7 @@ class DynamicTaintTracker:
         *,
         user_intent: str = "",
         tool_schemas: dict[str, str] | None = None,
+        hitl_token: str = "",
     ) -> tuple[dict[str, Any], TaintDecision]:
         """Inspect a non-streaming OpenAI response and circuit-break tainted sink tool calls."""
         choices = response_payload.get("choices")
@@ -1004,6 +1268,7 @@ class DynamicTaintTracker:
             all_tool_calls,
             user_intent=user_intent,
             tool_schemas=tool_schemas,
+            hitl_token=hitl_token,
         )
         if not decision.blocked:
             return response_payload, decision

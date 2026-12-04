@@ -51,24 +51,24 @@ def test_five_stage_ablation_profiles_progression() -> None:
 
 
 def test_gateway_settings_decoupled_v3_toggles() -> None:
-    """New enable_dynamic_threshold and enable_adaptive_risk switches default False for v2.1 parity."""
+    """enable_dynamic_threshold and enable_adaptive_risk switches default True in v3.1+ and can be toggled."""
     cfg = GatewaySettings(
         _env_file=None,
         upstream_base_url="https://mock.local/v1",
         upstream_api_key="sk-test",
     )
-    assert cfg.enable_dynamic_threshold is False
-    assert cfg.enable_adaptive_risk is False
+    assert cfg.enable_dynamic_threshold is True
+    assert cfg.enable_adaptive_risk is True
 
-    cfg_on = GatewaySettings(
+    cfg_off = GatewaySettings(
         _env_file=None,
         upstream_base_url="https://mock.local/v1",
         upstream_api_key="sk-test",
-        enable_dynamic_threshold=True,
-        enable_adaptive_risk=True,
+        enable_dynamic_threshold=False,
+        enable_adaptive_risk=False,
     )
-    assert cfg_on.enable_dynamic_threshold is True
-    assert cfg_on.enable_adaptive_risk is True
+    assert cfg_off.enable_dynamic_threshold is False
+    assert cfg_off.enable_adaptive_risk is False
 
 
 def test_step4_archived_json_and_report_integrity() -> None:

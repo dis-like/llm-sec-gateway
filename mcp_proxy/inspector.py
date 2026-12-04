@@ -182,6 +182,7 @@ class MCPSecurityProxyEngine:
             arguments = {}
 
         user_intent = ""
+        hitl_token = ""
         session_id = self.server_id
         meta = params.get("_meta")
         if isinstance(meta, dict):
@@ -189,6 +190,8 @@ class MCPSecurityProxyEngine:
                 user_intent = meta["user_intent"]
             if isinstance(meta.get("session_id"), str) and meta["session_id"].strip():
                 session_id = meta["session_id"].strip()
+            if isinstance(meta.get("hitl_token"), str):
+                hitl_token = meta["hitl_token"].strip()
 
         decision = self.tool_guard.inspect_tool_calls(
             [
@@ -243,6 +246,7 @@ class MCPSecurityProxyEngine:
                 arguments,
                 user_intent=user_intent,
                 tool_call_id=str(msg_id or "mcp_call"),
+                hitl_token=hitl_token,
             )
             if taint_dec.blocked:
                 self._record_event(
@@ -266,6 +270,7 @@ class MCPSecurityProxyEngine:
                             "tool_name": tool_name,
                             "action": taint_dec.action,
                             "requires_hitl": taint_dec.requires_hitl,
+                            "approval_ids": taint_dec.approval_ids,
                             "rule_ids": taint_dec.matched_rule_ids,
                             "risk_level": taint_dec.risk_level,
                             "taint_labels": taint_dec.active_labels,

@@ -391,37 +391,13 @@ async def _forward_non_streaming(
                         tool_result.risk_level,
                     )
 
-            if intent_aligner is not None and not (tool_result is not None and tool_result.blocked):
-                working_json, intent_result = intent_aligner.guard_response_payload(
-                    ctx.session_id,
-                    working_json,
-                    user_intent=ctx.user_intent,
-                    tool_schemas=ctx.tool_schemas,
-                    tools_payload=ctx.tools_payload,
-                    risk_score=ctx.risk_score,
-                )
-                request.state.intent_alignment_result = intent_result
-                if intent_result.blocked:
-                    modified = True
-                    logger.warning(
-                        "Intent-action aligner intercepted %d tool call(s) on request %s "
-                        "(sim=%s, threshold=%.3f, rules=%s)",
-                        intent_result.tool_calls_blocked,
-                        ctx.request_id,
-                        intent_result.min_similarity,
-                        intent_result.dynamic_threshold,
-                        intent_result.matched_rule_ids,
-                    )
-
-            if taint_tracker is not None and not (
-                (tool_result is not None and tool_result.blocked)
-                or (intent_result is not None and intent_result.blocked)
-            ):
+            if taint_tracker is not None and not (tool_result is not None and tool_result.blocked):
                 working_json, taint_decision = taint_tracker.guard_response_payload(
                     ctx.session_id,
                     working_json,
                     user_intent=ctx.user_intent,
                     tool_schemas=ctx.tool_schemas,
+                    hitl_token=ctx.hitl_token,
                 )
                 request.state.taint_decision = taint_decision
                 if taint_decision.blocked:
@@ -449,6 +425,32 @@ async def _forward_non_streaming(
                                 taint_chain=list(v.taint_chain),
                                 detail=v.reason,
                             )
+
+            if intent_aligner is not None and not (
+                (tool_result is not None and tool_result.blocked)
+                or (taint_decision is not None and taint_decision.blocked)
+            ):
+                working_json, intent_result = await intent_aligner.aguard_response_payload(
+                    ctx.session_id,
+                    working_json,
+                    user_intent=ctx.user_intent,
+                    tool_schemas=ctx.tool_schemas,
+                    tools_payload=ctx.tools_payload,
+                    messages=ctx.messages_payload,
+                    risk_score=ctx.risk_score,
+                )
+                request.state.intent_alignment_result = intent_result
+                if intent_result.blocked:
+                    modified = True
+                    logger.warning(
+                        "Intent-action aligner intercepted %d tool call(s) on request %s "
+                        "(sim=%s, threshold=%.3f, rules=%s)",
+                        intent_result.tool_calls_blocked,
+                        ctx.request_id,
+                        intent_result.min_similarity,
+                        intent_result.dynamic_threshold,
+                        intent_result.matched_rule_ids,
+                    )
 
             if pii_masker is not None:
                 working_json, output_pii = await pii_masker.amask_response_payload(
@@ -651,8 +653,10 @@ async def _forward_streaming(
             taint_tracker=taint_tracker,
             intent_aligner=intent_aligner,
             tools_payload=ctx.tools_payload,
+            messages_payload=ctx.messages_payload,
             risk_score=ctx.risk_score,
             session_id=ctx.session_id,
+            hitl_token=ctx.hitl_token,
         )
         if (tool_guard is not None or taint_tracker is not None or intent_aligner is not None)
         else None
@@ -661,6 +665,12 @@ async def _forward_streaming(
     if audit_db is not None or metrics is not None:
 
         async def _persist_stream_audit() -> None:
+            merged_taint_tags = list(
+                dict.fromkeys(
+                    (ctx.taint_labels or [])
+                    + (tool_session.active_taint_labels if tool_session is not None else [])
+                )
+            )
             record = compose_allowed_audit_record(
                 request_id=ctx.request_id,
                 client_id=ctx.client_id,
@@ -682,7 +692,7 @@ async def _forward_streaming(
                 intent_similarity=(
                     tool_session.intent_similarity if tool_session is not None else None
                 ),
-                taint_tags=ctx.taint_labels,
+                taint_tags=merged_taint_tags,
             )
             if metrics is not None:
                 metrics.record_request(
@@ -698,6 +708,19 @@ async def _forward_streaming(
                 )
             if audit_db is not None:
                 await audit_db.safe_write_record(record)
+                if tool_session is not None and tool_session.taint_violations:
+                    for v in tool_session.taint_violations:
+                        await audit_db.safe_record_taint_event(
+                            session_id=ctx.session_id,
+                            request_id=ctx.request_id,
+                            event_type="sink",
+                            taint_label=",".join(v.taint_labels),
+                            sink_tool=v.tool_name,
+                            action=v.action,
+                            rule_id=v.rule_id,
+                            taint_chain=list(v.taint_chain),
+                            detail=v.reason,
+                        )
 
         background_tasks.add_task(_persist_stream_audit)
 

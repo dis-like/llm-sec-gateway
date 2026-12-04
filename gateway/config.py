@@ -30,9 +30,12 @@ class GatewaySettings(BaseSettings):
     onnx_tokenizer_path: str = ""
 
     enable_stage4_judge: bool = False
+    judge_backend_type: str = "openai"  # "openai" | "local_classifier"
     judge_base_url: str = ""
     judge_api_key: str = ""
     judge_model: str = "deepseek-chat"
+    local_classifier_model_name: str = "protectai/deberta-v3-base-prompt-injection-v2"
+    local_classifier_threshold: float = 0.50
     judge_gray_zone_low: float = 0.45
     judge_gray_zone_high: float = 0.65
     judge_timeout_seconds: float = 3.0
@@ -52,12 +55,12 @@ class GatewaySettings(BaseSettings):
     pii_presidio_entities: str = "PERSON,ORGANIZATION"
     pii_presidio_score_threshold: float = 0.65
 
-    # v3.0 modular ablation switches (Steps 1-3, default False in v2.1.0 baseline)
-    enable_dynamic_threshold: bool = False
-    enable_adaptive_risk: bool = False
-    enable_taint_tracker: bool = False
-    enable_intent_aligner: bool = False
-    enable_distilled_rules: bool = False
+    # v3.x runtime security switches (enabled by default in v3.1+; toggleable for ablation)
+    enable_dynamic_threshold: bool = True
+    enable_adaptive_risk: bool = True
+    enable_taint_tracker: bool = True
+    enable_intent_aligner: bool = True
+    enable_distilled_rules: bool = True
     distilled_rules_file_path: str = "config/rules_distilled.yaml"
 
     enable_rate_limit: bool = True

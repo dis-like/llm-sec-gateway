@@ -218,6 +218,8 @@ def taint_guard_headers(taint_decision: TaintDecision | None) -> dict[str, str]:
         headers["X-Gateway-Taint-Action"] = taint_decision.action
     if taint_decision.requires_hitl:
         headers["X-Gateway-HITL-Required"] = "true"
+    if taint_decision.approval_ids:
+        headers["X-Gateway-HITL-Approval-ID"] = ",".join(taint_decision.approval_ids)
     if taint_decision.matched_rule_ids:
         headers["X-Gateway-Taint-Rules"] = ",".join(taint_decision.matched_rule_ids)
     if taint_decision.taint_chain:
@@ -430,6 +432,8 @@ class IngressContext:
     dynamic_threshold: float = 0.0
     tool_privilege_weight: float = 0.0
     tools_payload: list[dict[str, Any]] | None = None
+    messages_payload: list[dict[str, Any]] | None = None
+    hitl_token: str = ""
 
 
 async def run_ingress_pipeline(
@@ -868,6 +872,13 @@ async def run_ingress_pipeline(
         if active_taint_labels:
             taint_ingress_headers["X-Gateway-Taint-Labels"] = ",".join(active_taint_labels)
         if audit_db is not None and len(taint_state.events) > prev_event_count:
+            prov_snapshot = {
+                "untrusted_hosts": sorted(taint_state.untrusted_hosts)[:40],
+                "untrusted_emails": sorted(taint_state.untrusted_emails)[:40],
+                "untrusted_paths": sorted(taint_state.untrusted_paths)[:40],
+                "confidential_tokens": sorted(taint_state.confidential_tokens)[:60],
+                "pii_redacted_seen": bool(taint_state.pii_redacted_seen),
+            }
             for new_evt in taint_state.events[prev_event_count:]:
                 background_tasks.add_task(
                     audit_db.safe_record_taint_event,
@@ -879,6 +890,7 @@ async def run_ingress_pipeline(
                     turn_index=new_evt.turn_index,
                     action="taint",
                     detail=new_evt.detail,
+                    provenance=prov_snapshot,
                 )
 
     # 9. Cache first-turn user intent (lazily encoded in one batch with tool_calls on Turn 1)
@@ -927,4 +939,8 @@ async def run_ingress_pipeline(
         dynamic_threshold=eff_dyn_threshold,
         tool_privilege_weight=p_tools,
         tools_payload=tools_payload,
+        messages_payload=(
+            payload.get("messages") if isinstance(payload.get("messages"), list) else None
+        ),
+        hitl_token=(request.headers.get("x-gateway-hitl-token") or "").strip(),
     )
