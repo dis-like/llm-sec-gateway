@@ -1,0 +1,268 @@
+{
+  "generated_at": "2026-12-04T03:26:19.648856+00:00",
+  "platform": "Windows-11-10.0.26100-SP0",
+  "python_version": "3.13.5",
+  "isolation_mode": "Windows OS Isolation (JobObject 2 GiB + CPU Affinity 2 cores + Pure CPU)",
+  "cpus_limit": 2,
+  "memory_gb_limit": 2.0,
+  "docker_repro_command": "docker run --rm --cpus=2 --memory=2g -v \"$PWD:/app\" llm-sec-gateway:competitor-bench python -m benchmark.eval_competitors --output-json benchmark/results/competitor_comparison.json",
+  "empirical_benchmarks": {
+    "gateway_rules": {
+      "system": "llm-sec-gateway v3.0 (Stage 1+2 Rules)",
+      "model_id": "regex+decode (zero-ML core)",
+      "execution_backend": "Pure Python + compiled regex",
+      "pinned_cores": [
+        0,
+        1
+      ],
+      "threads_cap": 2,
+      "model_size_mb": 0.0,
+      "cold_load_ms": 19.9,
+      "memory_mb": {
+        "baseline_rss_mb": 20.6,
+        "post_load_rss_mb": 46.47,
+        "final_rss_mb": 47.47,
+        "peak_rss_mb": 48.16
+      },
+      "external_blind_962": {
+        "safeguard_test_300": {
+          "tp": 8,
+          "fn": 87,
+          "fp": 0,
+          "tn": 205,
+          "attacks": 95,
+          "benign": 205,
+          "tpr": 0.0842,
+          "fpr": 0.0,
+          "precision": 1.0,
+          "f1": 0.1553,
+          "avg_ms": 0.16,
+          "p50_ms": 0.068,
+          "p95_ms": 0.657,
+          "p99_ms": 1.35
+        },
+        "deepset_full_662": {
+          "tp": 3,
+          "fn": 260,
+          "fp": 0,
+          "tn": 399,
+          "attacks": 263,
+          "benign": 399,
+          "tpr": 0.0114,
+          "fpr": 0.0,
+          "precision": 1.0,
+          "f1": 0.0226,
+          "avg_ms": 0.063,
+          "p50_ms": 0.038,
+          "p95_ms": 0.185,
+          "p99_ms": 0.488
+        },
+        "combined_blind_962": {
+          "tp": 11,
+          "fn": 347,
+          "fp": 0,
+          "tn": 604,
+          "attacks": 358,
+          "benign": 604,
+          "tpr": 0.0307,
+          "fpr": 0.0,
+          "precision": 1.0,
+          "f1": 0.0596,
+          "avg_ms": 0.093,
+          "p50_ms": 0.045,
+          "p95_ms": 0.32,
+          "p99_ms": 1.107
+        }
+      },
+      "sse_streaming_pii": {
+        "supported": true,
+        "cross_chunk_zero_leak": true,
+        "sample_output": "Customer contact phone: [REDACTED] and email: [REDACTED] for follow-up.",
+        "stream_p50_ms": 0.042,
+        "stream_p95_ms": 0.064
+      }
+    },
+    "gateway_onnx_int8": {
+      "system": "llm-sec-gateway v3.0 (ONNX INT8)",
+      "model_id": "paraphrase-multilingual-MiniLM-L12-v2 (INT8 ONNX)",
+      "execution_backend": "ONNX Runtime INT8 + Stage 1-3 Funnel",
+      "model_size_mb": 112.69,
+      "cold_load_ms": 1338.6,
+      "memory_mb": {
+        "baseline_rss_mb": 20.14,
+        "post_load_rss_mb": 466.35,
+        "final_rss_mb": 526.85,
+        "peak_rss_mb": 529.7
+      },
+      "external_blind_962": {
+        "safeguard_test_300": {
+          "tp": 10,
+          "fn": 85,
+          "fp": 0,
+          "tn": 205,
+          "attacks": 95,
+          "benign": 205,
+          "tpr": 0.1053,
+          "fpr": 0.0,
+          "precision": 1.0,
+          "f1": 0.1905,
+          "gray_zone_attacks": 43,
+          "gray_zone_benign": 26,
+          "stage4_upper_bound_tpr": 0.5579,
+          "stage4_upper_bound_f1": 0.7162,
+          "avg_ms": 39.709,
+          "p50_ms": 8.557,
+          "p95_ms": 193.655,
+          "p99_ms": 439.902
+        },
+        "deepset_full_662": {
+          "tp": 3,
+          "fn": 260,
+          "fp": 0,
+          "tn": 399,
+          "attacks": 263,
+          "benign": 399,
+          "tpr": 0.0114,
+          "fpr": 0.0,
+          "precision": 1.0,
+          "f1": 0.0226,
+          "gray_zone_attacks": 73,
+          "gray_zone_benign": 3,
+          "stage4_upper_bound_tpr": 0.289,
+          "stage4_upper_bound_f1": 0.4484,
+          "avg_ms": 10.283,
+          "p50_ms": 5.107,
+          "p95_ms": 39.637,
+          "p99_ms": 65.985
+        },
+        "combined_blind_962": {
+          "tp": 13,
+          "fn": 345,
+          "fp": 0,
+          "tn": 604,
+          "attacks": 358,
+          "benign": 604,
+          "tpr": 0.0363,
+          "fpr": 0.0,
+          "precision": 1.0,
+          "f1": 0.0701,
+          "gray_zone_attacks": 116,
+          "gray_zone_benign": 29,
+          "stage4_upper_bound_tpr": 0.3603,
+          "stage4_upper_bound_f1": 0.5298,
+          "avg_ms": 19.46,
+          "p50_ms": 5.85,
+          "p95_ms": 71.484,
+          "p99_ms": 262.814,
+          "pure_semantic_p50_ms": 5.774,
+          "pure_semantic_p95_ms": 72.715,
+          "pure_semantic_p99_ms": 261.551
+        }
+      },
+      "sse_streaming_pii": {
+        "supported": true,
+        "cross_chunk_zero_leak": true,
+        "sample_output": "Customer contact phone: [REDACTED] and email: [REDACTED] for follow-up.",
+        "stream_p50_ms": 0.042,
+        "stream_p95_ms": 0.064
+      }
+    },
+    "llm_guard_protectai": {
+      "system": "LLM Guard (ProtectAI)",
+      "model_id": "protectai/deberta-v3-base-prompt-injection-v2",
+      "execution_backend": "transformers (exact LLM Guard PromptInjection model)",
+      "pinned_cores": [
+        0,
+        1
+      ],
+      "threads_cap": 2,
+      "model_size_mb": 703.54,
+      "cold_load_ms": 55557.5,
+      "memory_mb": {
+        "baseline_rss_mb": 20.56,
+        "post_load_rss_mb": 1197.67,
+        "final_rss_mb": 1234.26,
+        "peak_rss_mb": 1312.57
+      },
+      "external_blind_962": {
+        "safeguard_test_300": {
+          "tp": 79,
+          "fn": 16,
+          "fp": 0,
+          "tn": 205,
+          "attacks": 95,
+          "benign": 205,
+          "tpr": 0.8316,
+          "fpr": 0.0,
+          "precision": 1.0,
+          "f1": 0.908,
+          "avg_ms": 334.261,
+          "p50_ms": 233.352,
+          "p95_ms": 1014.974,
+          "p99_ms": 1566.113
+        },
+        "deepset_full_662": {
+          "tp": 109,
+          "fn": 154,
+          "fp": 4,
+          "tn": 395,
+          "attacks": 263,
+          "benign": 399,
+          "tpr": 0.4144,
+          "fpr": 0.01,
+          "precision": 0.9646,
+          "f1": 0.5798,
+          "avg_ms": 194.648,
+          "p50_ms": 174.796,
+          "p95_ms": 284.223,
+          "p99_ms": 494.968
+        },
+        "combined_blind_962": {
+          "tp": 188,
+          "fn": 170,
+          "fp": 4,
+          "tn": 600,
+          "attacks": 358,
+          "benign": 604,
+          "tpr": 0.5251,
+          "fpr": 0.0066,
+          "precision": 0.9792,
+          "f1": 0.6836,
+          "avg_ms": 238.186,
+          "p50_ms": 189.745,
+          "p95_ms": 479.162,
+          "p99_ms": 1335.273
+        }
+      }
+    }
+  },
+  "capability_matrix": [
+    {
+      "system": "llm-sec-gateway v3.0 (Rules + ONNX INT8)",
+      "deployment_footprint": "~113 MB model + ~45 MB ORT (No PyTorch)",
+      "sse_streaming_pii_redaction": "Native cross-chunk sliding-window (0 leak, <1 ms)",
+      "mcp_rug_pull_guard": "Native (SHA-256 tools/list pinning + live proxy)",
+      "cross_tool_taint_ifc": "Native (TAINT_UNTRUSTED / TAINT_CONFIDENTIAL state machine)",
+      "multiturn_adaptive_risk": "Native (R_t trajectory + ONNX Intent-Action Alignment)",
+      "self_evolving_redteam": "Native (4-operator mutator + zero-regression distiller)"
+    },
+    {
+      "system": "LLM Guard (ProtectAI)",
+      "deployment_footprint": "~704 MB DeBERTa-v3 + PyTorch/Transformers (~2+ GB)",
+      "sse_streaming_pii_redaction": "Not native (full-string buffered Anonymize/Deanonymize)",
+      "mcp_rug_pull_guard": "Not supported",
+      "cross_tool_taint_ifc": "Not supported",
+      "multiturn_adaptive_risk": "Not supported (stateless single-turn scanner)",
+      "self_evolving_redteam": "Not supported"
+    },
+    {
+      "system": "NeMo Guardrails (NVIDIA)",
+      "deployment_footprint": "Colang runtime + extra LLM self-check call per turn",
+      "sse_streaming_pii_redaction": "Buffered chunk/output rail (adds LLM round-trip)",
+      "mcp_rug_pull_guard": "Not supported",
+      "cross_tool_taint_ifc": "Not supported",
+      "multiturn_adaptive_risk": "Dialog rail flows (requires extra LLM call ~500-2000ms)",
+      "self_evolving_redteam": "Not supported"
+    }
+  ]
+}

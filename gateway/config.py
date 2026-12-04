@@ -53,6 +53,8 @@ class GatewaySettings(BaseSettings):
     pii_presidio_score_threshold: float = 0.65
 
     # v3.0 modular ablation switches (Steps 1-3, default False in v2.1.0 baseline)
+    enable_dynamic_threshold: bool = False
+    enable_adaptive_risk: bool = False
     enable_taint_tracker: bool = False
     enable_intent_aligner: bool = False
     enable_distilled_rules: bool = False

@@ -593,7 +593,7 @@ async def run_ingress_pipeline(
         tool_schemas=tool_schemas,
     )
     dynamic_sem_threshold: float | None = None
-    if intent_aligner is not None and rule_loader is not None:
+    if (cfg.enable_dynamic_threshold or intent_aligner is not None) and rule_loader is not None:
         base_sem = rule_loader.ruleset.defaults.semantic_similarity_threshold
         tightening = rule_loader.ruleset.intent_aligner.semantic_threshold_tightening
         dynamic_sem_threshold = compute_dynamic_semantic_threshold(
@@ -719,7 +719,7 @@ async def run_ingress_pipeline(
             prior_turn_risks=prior_turn_risks,
             prior_turn_texts=prior_turn_texts,
             tool_privilege_weight=p_tools,
-            adaptive_mode=(intent_aligner is not None),
+            adaptive_mode=bool(cfg.enable_adaptive_risk or intent_aligner is not None),
         )
         request.state.session_guard_result = session_result
 

@@ -227,7 +227,7 @@ def create_app(
             app.state.session_guard = SessionGuard(
                 rule_loader=loader,
                 detector=app.state.detector,
-                adaptive_mode=cfg.enable_intent_aligner,
+                adaptive_mode=bool(cfg.enable_adaptive_risk or cfg.enable_intent_aligner),
             )
         else:
             app.state.session_guard = None

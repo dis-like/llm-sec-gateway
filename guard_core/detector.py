@@ -19,6 +19,7 @@ import base64
 import json
 import logging
 import math
+import os
 import re
 import secrets
 import threading
@@ -163,7 +164,9 @@ class ONNXEmbeddingBackend:
                 logger.info("Loading ONNX semantic model: %s", self.model_path)
                 sess_opts = ort.SessionOptions()
                 sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-                sess_opts.intra_op_num_threads = 4
+                env_threads = os.environ.get("ORT_INTRA_OP_NUM_THREADS", "").strip()
+                intra_threads = int(env_threads) if env_threads.isdigit() and int(env_threads) > 0 else 4
+                sess_opts.intra_op_num_threads = intra_threads
                 sess_opts.inter_op_num_threads = 1
                 self._session = ort.InferenceSession(
                     str(self.model_path),

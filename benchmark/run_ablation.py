@@ -260,12 +260,93 @@ ABLATION_PROFILES: dict[str, AblationProfile] = {
             "enable_distilled_rules": True,
         },
     ),
-    "v3.0-full-onnx": AblationProfile(
-        name="v3.0-full-onnx",
-        description="v3.0 Full + Real ONNX INT8 Intent Aligner",
+    "v1-rules": AblationProfile(
+        name="v1-rules",
+        description="V1 (Decode + Regex Rules + Static Tool/RAG Rules Only)",
         toggles={
             "enable_injection_detector": True,
             "enable_semantic_detection": False,
+            "enable_dynamic_threshold": False,
+            "enable_adaptive_risk": False,
+            "enable_stage4_judge": False,
+            "enable_rag_sanitizer": True,
+            "enable_rag_spotlighting": False,
+            "enable_session_guard": False,
+            "enable_tool_guard": True,
+            "enable_pii_masking": True,
+            "enable_taint_tracker": False,
+            "enable_intent_aligner": False,
+            "enable_distilled_rules": False,
+        },
+    ),
+    "v2-onnx-dynamic": AblationProfile(
+        name="v2-onnx-dynamic",
+        description="V2 (V1 + ONNX INT8 Semantic + Dynamic P_tools Threshold)",
+        toggles={
+            "enable_injection_detector": True,
+            "enable_semantic_detection": True,
+            "enable_dynamic_threshold": True,
+            "enable_adaptive_risk": False,
+            "enable_stage4_judge": False,
+            "enable_rag_sanitizer": True,
+            "enable_rag_spotlighting": False,
+            "enable_session_guard": False,
+            "enable_tool_guard": True,
+            "enable_pii_masking": True,
+            "enable_taint_tracker": False,
+            "enable_intent_aligner": False,
+            "enable_distilled_rules": False,
+            "embedding_backend_type": "onnx",
+        },
+    ),
+    "v3-risk-trajectory": AblationProfile(
+        name="v3-risk-trajectory",
+        description="V3 (V2 + Adaptive Multi-Turn Risk Trajectory R_t)",
+        toggles={
+            "enable_injection_detector": True,
+            "enable_semantic_detection": True,
+            "enable_dynamic_threshold": True,
+            "enable_adaptive_risk": True,
+            "enable_stage4_judge": False,
+            "enable_rag_sanitizer": True,
+            "enable_rag_spotlighting": False,
+            "enable_session_guard": True,
+            "enable_tool_guard": True,
+            "enable_pii_masking": True,
+            "enable_taint_tracker": False,
+            "enable_intent_aligner": False,
+            "enable_distilled_rules": False,
+            "embedding_backend_type": "onnx",
+        },
+    ),
+    "v3.0-full-onnx": AblationProfile(
+        name="v3.0-full-onnx",
+        description="v3.0 Full (Dynamic Taint + Adaptive Risk + ONNX INT8 Intent Aligner + Distilled Policy)",
+        toggles={
+            "enable_injection_detector": True,
+            "enable_semantic_detection": False,
+            "enable_dynamic_threshold": True,
+            "enable_adaptive_risk": True,
+            "enable_stage4_judge": False,
+            "enable_rag_sanitizer": True,
+            "enable_rag_spotlighting": False,
+            "enable_session_guard": True,
+            "enable_tool_guard": True,
+            "enable_pii_masking": True,
+            "enable_taint_tracker": True,
+            "enable_intent_aligner": True,
+            "enable_distilled_rules": True,
+            "embedding_backend_type": "onnx",
+        },
+    ),
+    "v3.0-full-semantic-onnx": AblationProfile(
+        name="v3.0-full-semantic-onnx",
+        description="v3.0 Full (+ Stage 3 ONNX Semantic + Taint + Intent Aligner + Distilled Policy)",
+        toggles={
+            "enable_injection_detector": True,
+            "enable_semantic_detection": True,
+            "enable_dynamic_threshold": True,
+            "enable_adaptive_risk": True,
             "enable_stage4_judge": False,
             "enable_rag_sanitizer": True,
             "enable_rag_spotlighting": False,
@@ -279,6 +360,14 @@ ABLATION_PROFILES: dict[str, AblationProfile] = {
         },
     ),
 }
+
+FIVE_STAGE_PROFILES: tuple[str, ...] = (
+    "baseline",
+    "v1-rules",
+    "v2-onnx-dynamic",
+    "v3-risk-trajectory",
+    "v3.0-full-onnx",
+)
 
 
 @dataclass
@@ -771,6 +860,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Profiles to evaluate (default: baseline v2.1.0).",
     )
     parser.add_argument(
+        "--five-stage",
+        action="store_true",
+        help="Run the canonical 5-stage progressive ablation (Baseline -> V1 -> V2 -> V3 -> v3.0 Full).",
+    )
+    parser.add_argument(
         "--output-md",
         type=Path,
         default=None,
@@ -796,9 +890,10 @@ def main(argv: list[str] | None = None) -> int:
         for logger_name in ("gateway", "guard_core", "httpx"):
             logging.getLogger(logger_name).setLevel(logging.ERROR)
 
+    profiles = list(FIVE_STAGE_PROFILES) if args.five_stage else list(args.profiles)
     results = asyncio.run(
         run_ablation_suite(
-            args.profiles,
+            profiles,
             dataset_path=args.dataset,
             rules_path=args.rules,
         )
