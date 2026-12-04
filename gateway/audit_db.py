@@ -346,11 +346,26 @@ class AuditDatabase:
                     COALESCE(SUM(pii_input_redacted), 0) AS total_pii_input_redacted,
                     COALESCE(SUM(pii_output_redacted), 0) AS total_pii_output_redacted,
                     COALESCE(AVG(gateway_overhead_ms), 0.0) AS avg_gateway_overhead_ms,
-                    COALESCE(SUM(estimated_tokens), 0) AS total_estimated_tokens
+                    COALESCE(SUM(estimated_tokens), 0) AS total_estimated_tokens,
+                    COALESCE(AVG(risk_score), 0.0) AS avg_risk_score,
+                    COALESCE(MAX(risk_score), 0.0) AS max_risk_score
                 FROM audit_logs
                 """
             )
             row = await cursor.fetchone()
+            taint_cur = await conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_taint_events,
+                    COALESCE(SUM(CASE WHEN action IN ('block', 'hitl_required') THEN 1 ELSE 0 END), 0)
+                        AS taint_blocked_events
+                FROM taint_events
+                """
+            )
+            taint_row = await taint_cur.fetchone()
+
+        total_taint = int(taint_row["total_taint_events"]) if taint_row is not None else 0
+        taint_blocked = int(taint_row["taint_blocked_events"]) if taint_row is not None else 0
 
         if row is None:
             return {
@@ -361,6 +376,10 @@ class AuditDatabase:
                 "total_pii_output_redacted": 0,
                 "avg_gateway_overhead_ms": 0.0,
                 "total_estimated_tokens": 0,
+                "avg_risk_score": 0.0,
+                "max_risk_score": 0.0,
+                "total_taint_events": total_taint,
+                "taint_blocked_events": taint_blocked,
             }
 
         return {
@@ -371,6 +390,10 @@ class AuditDatabase:
             "total_pii_output_redacted": int(row["total_pii_output_redacted"]),
             "avg_gateway_overhead_ms": round(float(row["avg_gateway_overhead_ms"]), 3),
             "total_estimated_tokens": int(row["total_estimated_tokens"]),
+            "avg_risk_score": round(float(row["avg_risk_score"]), 2),
+            "max_risk_score": round(float(row["max_risk_score"]), 2),
+            "total_taint_events": total_taint,
+            "taint_blocked_events": taint_blocked,
         }
 
     async def record_session_turn(
@@ -607,4 +630,44 @@ class AuditDatabase:
                 item["taint_chain"] = json.loads(item["taint_chain"])
             except (TypeError, json.JSONDecodeError):
                 item["taint_chain"] = []
+        return items
+
+    async def query_recent_taint_events(
+        self,
+        limit: int = 30,
+        *,
+        session_id: str | None = None,
+        blocked_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Query recent dynamic taint lineage events ordered newest-first (for /v1/audit/taint)."""
+        safe_limit = max(1, min(int(limit), 200))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if session_id:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        if blocked_only:
+            clauses.append("action IN ('block', 'hitl_required')")
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = (
+            "SELECT id, session_id, timestamp, request_id, event_type, taint_label, "
+            "source_tool, sink_tool, turn_index, action, rule_id, taint_chain, detail "
+            f"FROM taint_events {where_sql} ORDER BY id DESC LIMIT ?"
+        )
+        params.append(safe_limit)
+
+        conn = await self._ensure_conn()
+        async with self._lock:
+            cursor = await conn.execute(sql, params)
+            rows = await cursor.fetchall()
+
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            try:
+                item["taint_chain"] = json.loads(item["taint_chain"])
+            except (TypeError, json.JSONDecodeError):
+                item["taint_chain"] = []
+            items.append(item)
         return items

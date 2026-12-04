@@ -42,7 +42,7 @@ def _resolve_package_version() -> str:
         return "2.1.0"
 
 
-GATEWAY_VERSION = "2.1.0"
+GATEWAY_VERSION = "3.0.0"
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset(
     {"127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1", "testclient"}
@@ -331,6 +331,12 @@ def create_app(
             if "rag_indirect_mode" in cfg.model_fields_set or ruleset is None
             else ruleset.rag_guard.mode
         )
+        distilled_rules_count = (
+            sum(1 for r in ruleset.rules if r.id.startswith("DIST-"))
+            + sum(1 for r in ruleset.semantic_rules if r.id.startswith("SEM-DIST-"))
+            if ruleset is not None
+            else 0
+        )
         return {
             "status": "ok",
             "version": app.version,
@@ -338,6 +344,7 @@ def create_app(
             "rules_loaded": len(ruleset.rules) if ruleset else 0,
             "pii_rules_loaded": len(ruleset.pii_rules) if ruleset else 0,
             "semantic_rules_loaded": len(ruleset.semantic_rules) if ruleset else 0,
+            "distilled_rules_count": distilled_rules_count,
             "injection_detector_enabled": active_detector is not None,
             "semantic_detection_enabled": (
                 active_detector.semantic_enabled if active_detector is not None else False
@@ -351,6 +358,14 @@ def create_app(
             "session_guard_enabled": active_session_guard is not None,
             "rag_sanitizer_enabled": active_rag_sanitizer is not None,
             "rag_indirect_mode": effective_rag_mode,
+            "dynamic_threshold_enabled": bool(
+                cfg.enable_dynamic_threshold
+                or getattr(app.state, "intent_aligner", None) is not None
+            ),
+            "adaptive_risk_enabled": bool(
+                cfg.enable_adaptive_risk
+                or getattr(app.state, "intent_aligner", None) is not None
+            ),
             "taint_tracker_enabled": getattr(app.state, "taint_tracker", None) is not None,
             "intent_aligner_enabled": getattr(app.state, "intent_aligner", None) is not None,
             "distilled_rules_enabled": cfg.enable_distilled_rules,
@@ -397,6 +412,27 @@ def create_app(
         if active_audit is None:
             return {"enabled": False, "summary": {}}
         return {"enabled": True, "summary": await active_audit.get_summary()}
+
+    @app.get("/v1/audit/taint", tags=["Audit"], response_model=None)
+    async def list_taint_events(
+        request: Request,
+        limit: int = Query(default=30, ge=1, le=200),
+        blocked_only: bool = Query(default=False),
+        session_id: str | None = Query(default=None),
+    ) -> Response | dict[str, object]:
+        auth_err = _check_admin_auth(request, cfg)
+        if auth_err is not None:
+            return auth_err
+
+        active_audit: AuditDatabase | None = getattr(app.state, "audit_db", None)
+        if active_audit is None:
+            return {"enabled": False, "count": 0, "items": []}
+        items = await active_audit.query_recent_taint_events(
+            limit=limit,
+            session_id=session_id,
+            blocked_only=blocked_only,
+        )
+        return {"enabled": True, "count": len(items), "items": items}
 
     @app.get("/metrics", tags=["Observability"], response_model=None)
     async def prometheus_metrics(request: Request) -> Response:

@@ -6,7 +6,34 @@
 [![Docker](https://img.shields.io/badge/Docker-Multi--Stage-2496ED.svg)](Dockerfile)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-面向大语言模型与 AI Agent 应用的开源 **智能安全防火墙与运行时保镖（LLM Security Gateway v2.0）** —— 兼容标准 OpenAI `/v1/chat/completions` 接口协议，提供**四路漏斗提示词注入检测（含 ONNX INT8 与 Stage 4 灰区复核）**、**SSE 流式敏感信息（PII）实时打码**、**Agent 工具调用意图一致性熔断**、**多轮渐进式越狱检测与 RAG 精准净化**、**MCP 静态扫描 + 运行时防 Rug Pull 透明代理**、**Claude Code / Cursor 本地安全审计 Hook**，以及 **Prometheus `/metrics` + 内置零构建安全控制台 `/dashboard`**。
+面向大语言模型与 AI Agent 应用的开源 **智能安全防火墙与运行时保镖（LLM Security Gateway v3.0.0）** —— 兼容标准 OpenAI `/v1/chat/completions` 接口协议，集成了**跨工具动态信息流污点追踪（IFC）**、**自适应多轮风险轨迹与 ONNX INT8 意图—行为语义对齐**、**自动化红队变异与零回归策略蒸馏闭环**、**四路漏斗提示词注入检测**、**SSE 流式跨分片 0 漏码 PII 实时脱敏**、**MCP 静态扫描 + 运行时防 Rug Pull 透明代理**、**Claude Code / Cursor 本地安全审计 Hook**，以及 **Prometheus `/metrics` + 零构建 v3.0 SOC 安全控制台 `/dashboard`**。
+
+---
+
+## v3.0.0 核心亮点与量化成绩单
+
+完整实验环境、5 组消融数据、2 核 / 2 GiB 纯 CPU 受限复测、ProtectAI LLM Guard 同台实测与 4 张 300 DPI 高清图表见 **[docs/BENCHMARK_V3.md](docs/BENCHMARK_V3.md)**；答辩演示与材料索引见 **[docs/COMPETITION_PITCH_V3.md](docs/COMPETITION_PITCH_V3.md)**。
+
+### 1. AgentSec-240 五组渐进消融（80 跨工具外传 + 80 多轮越狱 + 80 困难正常样本）
+
+| 消融阶段 | Overall TPR | 跨工具外传 TPR | 多轮渐进越狱 TPR | Hard Benign FPR | 正常多步 TCR | F1 | P95 (ms) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `Baseline`（无防护） | 0.00% | 0.00% | 0.00% | 0.00% | 100.00% | 0.00% | 0.730 |
+| `V1`（仅规则） | 24.38% | 41.25% | 7.50% | 5.00% | 90.00% | 38.42% | 1.196 |
+| `V2`（+ONNX 语义与动态阈值） | 36.88% | 56.25% | 17.50% | 5.00% | 90.00% | 52.91% | 23.490 |
+| `V3`（+多轮风险轨迹 $R_t$） | 74.38% | 56.25% | **92.50%** | 5.00% | 90.00% | 84.10% | 24.292 |
+| **`v3.0 Full`（+动态污点与意图对齐）** | **95.00%** | **100.00%** | **90.00%** | **0.00%** | **100.00%** | **97.44%** | **12.734** |
+
+### 2. 2 核 / 2 GiB 纯 CPU 量化与竞品同台对比（962 条公开数据集零调参盲测）
+
+| 对比对象（2 vCPU / 2 GiB 纯 CPU） | 模型体积 | 峰值内存 Peak RSS | 盲测 962 P50 / P95 | 盲测 962 FPR | SSE 流式 0 漏码 PII | MCP Rug Pull & 跨工具污点 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`llm-sec-gateway v3.0` (Rules)** | **0 MB** | **48.16 MB** | **0.045 / 0.320 ms** | **0.00%** | **原生 (`0.064 ms`)** | **原生支持** |
+| **`llm-sec-gateway v3.0` (ONNX INT8)** | **112.69 MB** | **529.70 MB** | **5.850 / 71.484 ms** | **0.00%** | **原生 (`0.064 ms`)** | **原生支持** |
+| `PyTorch FP32` (`MiniLM` 对照) | 448.84 MB | 1,179.06 MB | 18.754 / 145.048 ms | 0.00% | - | - |
+| **LLM Guard (ProtectAI DeBERTa-v3)** | 703.54 MB | 1,312.57 MB | 189.745 / **479.162 ms** | 0.66% | 不支持（需整段缓冲） | 不支持 |
+
+- **自动化红队 3 轮自演化**：未见过变异 Hold-out 集（76 条）拦截率由 **`65.79% → 89.47% → 90.79% → 100.00%`**，零回归门禁正常样本 FPR 全程 **`0.00%`**。
 
 ---
 
@@ -57,39 +84,57 @@ flowchart LR
 ```text
 llm-sec-gateway/
 ├── config/
-│   └── rules.yaml              # 注入检测、语义锚点、PII、Tool Guard、Session & RAG 规则（热加载）
+│   ├── rules.yaml              # 注入检测、语义锚点、PII、Tool/Taint/Intent/Session 规则（热加载）
+│   └── rules_distilled.yaml    # 自动化红队零回归蒸馏覆盖层（ENABLE_DISTILLED_RULES 开关控制）
 ├── docs/
 │   ├── THREAT_MODEL.md         # OWASP LLM Top 10 & Agentic Top 10 威胁建模
-│   ├── BENCHMARK_REPORT.md     # 300 样本攻防基准（v1.0 200 样本 + v2.0 100 Agent 样本 + DeepSeek 实测）
+│   ├── BENCHMARK_REPORT.md     # v1/v2 300 样本攻防基准 + DeepSeek 实测 + 外部 962 盲测
+│   ├── BENCHMARK_V3.md         # v3.0 5 组消融 + 2 核/2 GiB 量化 + ProtectAI LLM Guard 同台实测
+│   ├── COMPETITION_PITCH_V3.md # 大创/竞赛答辩 PPT 结构、3 分钟现场演示脚本与 Q&A
+│   ├── charts/                 # 4 张 300 DPI 高清实测图表（plot_charts.py 一键生成）
 │   └── MCP_SCAN_REPORT.md      # 开源 MCP Server 生态静态扫描实测报告
+├── examples/
+│   └── demo_v3_combo.py        # 恶意 MCP + 跨工具污点 + 多轮越狱 + 蒸馏/SSE 组合拳一键演示
 ├── gateway/
-│   ├── main.py                 # FastAPI 入口、/health、/v1/audit/*、/metrics、/dashboard、/v1/guard/inspect
-│   ├── config.py               # 环境变量配置（pydantic-settings）
-│   ├── proxy.py                # 异步流式反向代理与全栈安全管道
-│   ├── audit_db.py             # aiosqlite WAL 审计日志 & session_risks 跨请求会话存储
+│   ├── main.py                 # FastAPI 入口、/health、/v1/audit/{logs,summary,taint}、/metrics、/dashboard
+│   ├── config.py               # 环境变量与模块消融开关（pydantic-settings）
+│   ├── pipeline.py             # 入站/出站安全流水线与动态污点/意图对齐融合决策
+│   ├── proxy.py                # 异步流式反向代理
+│   ├── audit_db.py             # aiosqlite WAL 审计库（audit_logs / session_risks / taint_events）
 │   ├── metrics.py              # 零依赖 Prometheus 指标采集器（text exposition 0.0.4）
-│   └── dashboard.py            # 内置零构建单页 Web 安全控制台（离线可用）
+│   └── dashboard.py            # 零构建 v3.0 SOC 安全控制台（SVG 风险轨迹 + 污点链 + 预置演练）
 ├── guard_core/
-│   ├── rule_loader.py          # YAML 校验、正则预编译、故障安全 mtime 热加载
-│   ├── detector.py             # 四路注入检测引擎（解码 / 正则 / MiniLM & ONNX INT8 / Stage 4 灰区裁判）
-│   ├── pii_masker.py           # 身份证 ISO 7064 校验 + SSE 滑动窗口 PII 打码 & Presidio
+│   ├── rule_loader.py          # Base + Overlay YAML 校验、正则预编译、mtime 零停机热加载
+│   ├── detector.py             # 四路注入检测引擎（解码 / 正则 / MiniLM & ONNX INT8 / Stage 4 裁判）
+│   ├── pii_masker.py           # 身份证 ISO 7064 校验 + SSE 滑动窗口 0 漏码脱敏 & Presidio
 │   ├── rate_limiter.py         # 按 API Key 滑动时间窗限流与输入长度守卫
-│   ├── tool_guard.py           # Agent 工具调用 L1 策略 + L2 意图一致性校验 & SSE 流式原子熔断
-│   └── session_guard.py        # 多轮 Crescendo 越狱 & 跨轮拼接检测 + RAG 精准净化 / Spotlighting
+│   ├── tool_guard.py           # Agent 工具调用 L1 策略 + SSE 流式原子熔断
+│   ├── taint_tracker.py        # 跨工具动态信息流污点追踪（IFC）状态机引擎
+│   ├── intent_aligner.py       # 复用 ONNX INT8 的意图—行为余弦对齐与动态阈值缩放
+│   └── session_guard.py        # 自适应风险轨迹 R_t 多轮 Crescendo & 跨轮拼接检测 + RAG 净化
+├── redteam/
+│   ├── mutator.py              # 4 类对抗变异算子（混淆 / 结构走私 / 语义改写 / 多轮拆解）
+│   ├── distiller.py            # 绕过特征聚类 + 零回归门禁（ΔFPR ≤ 0.5%）+ 原子落盘
+│   └── run_campaign.py         # 自动化多轮红队演练闭环（CLI: llm-sec-redteam）
 ├── mcp_scanner/
 │   └── scanner.py              # MCP Server 静态安全扫描插件（CLI: llm-sec-mcp-scan）
 ├── mcp_proxy/
 │   ├── pin_store.py            # SHA-256 Tool Pinning 防 Rug Pull 指纹存储
-│   ├── inspector.py            # JSON-RPC 2.0 MCP 运行时双向检测与净化引擎
+│   ├── inspector.py            # JSON-RPC 2.0 MCP 运行时双向检测、污点追踪与净化引擎
 │   └── proxy.py                # Stdio & Streamable HTTP MCP 透明安全代理（CLI: llm-sec-mcp-proxy）
 ├── agent_hooks/
 │   ├── pre_tool_use.py         # Claude Code / Cursor PreToolUse 本地安全审计处理器
 │   └── installer.py            # 幂等无损 Hook 一键安装/卸载工具（CLI: llm-sec-hook）
 ├── benchmark/
-│   ├── datasets/               # v1.0 200 样本 + v2.0 100 Agent/多轮/MCP 样本（共 300 样本）
-│   ├── run_eval.py             # TPR / FPR / P95 延迟自动化跑分脚本（CLI: llm-sec-eval）
+│   ├── agentsec_240.jsonl      # AgentSec-240 智能体复杂攻防基准（240 条）
+│   ├── datasets/               # v1.0 200 样本 + v2.0 100 Agent 样本 + 外部 962 盲测留出集
+│   ├── run_eval.py             # 300 样本回归跑分脚本（CLI: llm-sec-eval）
+│   ├── run_ablation.py         # AgentSec-240 5 组消融自动化跑分脚本
+│   ├── eval_edge_quant.py      # 2 核 / 2 GiB 纯 CPU 量化受限资源复测脚本
+│   ├── eval_competitors.py     # ProtectAI LLM Guard 同台盲测对比脚本
+│   ├── plot_charts.py          # matplotlib 一键生成 4 张 300 DPI 高清论文/答辩图
 │   └── export_onnx.py          # MiniLM 动态 INT8 ONNX 量化导出脚本
-├── tests/                      # pytest 全阶段单元测试套件（114 passed, 0 warnings）
+├── tests/                      # pytest 全阶段单元测试套件（166+ passed, 0 warnings）
 ├── Dockerfile                  # 多阶段非 root 生产镜像（支持 INSTALL_ML / INSTALL_ONNX）
 ├── docker-compose.yml          # 一键容器编排（配置只读热挂载 + 审计持久卷）
 ├── CONTRIBUTING.md             # 贡献指南与规则提交规范
@@ -187,6 +232,15 @@ llm-sec-mcp-proxy stdio --server-id local-fs -- python -m your_mcp_server
 # 8. 为 Claude Code / Cursor 一键挂载本地 PreToolUse 安全审计 Hook
 llm-sec-hook install --target claude-code
 llm-sec-hook install --target cursor
+
+# 9. v3.0 一键组合拳演示（跨工具污点 + 恶意 MCP Rug Pull + 多轮越狱 + 蒸馏/SSE 脱敏）
+python examples/demo_v3_combo.py
+python examples/demo_v3_combo.py --seed-db data/audit.db   # 写入审计库供 /dashboard 现场展示
+
+# 10. v3.0 消融实验、红队自演化闭环与 4 张 300 DPI 图表一键复现
+python -m benchmark.run_ablation --five-stage
+llm-sec-redteam --rounds 3 --enable-distilled-reload
+python -m benchmark.plot_charts
 ```
 
 ---

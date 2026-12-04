@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llm-sec-gateway"
-version = "2.1.0"
-description = "An OpenAI-compatible LLM & Agent Runtime Security Gateway with 4-stage prompt injection defense, streaming PII redaction, Agent tool-call circuit breaking, multi-turn Crescendo & RAG sanitization, MCP runtime proxy, Coding Agent hooks, and observability."
+version = "3.0.0"
+description = "An OpenAI-compatible LLM & Agent Runtime Security Gateway (v3.0) with Cross-Tool Dynamic Taint Tracking (IFC), Adaptive Risk Trajectory & ONNX INT8 Intent-Action Alignment, Self-Evolving Red-Team Policy Distillation, SSE Streaming PII Redaction, MCP Rug-Pull Proxy, and Built-in SOC Console."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
