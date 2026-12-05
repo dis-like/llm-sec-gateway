@@ -25,6 +25,7 @@ fallback for minimal/CI deployments) with dynamic tool-privilege risk scaling:
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import json
@@ -450,6 +451,7 @@ class IntentAligner:
         user_intent: str = "",
         tool_schemas: dict[str, str] | None = None,
         tools_payload: list[dict[str, Any]] | None = None,
+        messages: list[dict[str, Any]] | None = None,
         risk_score: float = 0.0,
     ) -> IntentAlignmentResult:
         """Compute semantic & capability alignment for proposed ``tool_calls``."""
@@ -465,14 +467,38 @@ class IntentAligner:
                 latency_ms=round((time.perf_counter() - start) * 1000.0, 3),
             )
 
+        # Extract first and latest trusted role="user" turns (immune to role="tool" injection)
+        trusted_user_turns: list[str] = []
+        if messages:
+            for m in messages:
+                if isinstance(m, dict) and str(m.get("role", "")).strip().lower() == "user":
+                    raw_c = m.get("content")
+                    if isinstance(raw_c, str) and raw_c.strip():
+                        trusted_user_turns.append(raw_c.strip())
+
         cached = self.get_cached_intent(session_id)
-        effective_intent = user_intent.strip() or (cached.intent_text if cached is not None else "")
+        effective_intent = (
+            user_intent.strip()
+            or ("\n".join(trusted_user_turns).strip())
+            or (cached.intent_text if cached is not None else "")
+        )
         if not effective_intent:
             return IntentAlignmentResult(
                 tool_privilege_weight=p_tools,
                 tool_calls_inspected=len(tool_calls),
                 latency_ms=round((time.perf_counter() - start) * 1000.0, 3),
             )
+
+        first_turn_text = (
+            trusted_user_turns[0]
+            if trusted_user_turns
+            else (cached.intent_text if cached is not None else effective_intent)
+        )[:400]
+        latest_turn_text = (
+            trusted_user_turns[-1][:400]
+            if len(trusted_user_turns) >= 2 and trusted_user_turns[-1][:400] != first_turn_text
+            else ""
+        )
 
         # Build action texts and batch-encode in a single call for minimal P95 latency
         normalized_calls: list[tuple[str, str, dict[str, Any], str, str]] = []
@@ -496,26 +522,39 @@ class IntentAligner:
                 latency_ms=round((time.perf_counter() - start) * 1000.0, 3),
             )
 
-        # Batch-encode [intent, *action_texts] in ONE inference pass when intent vector isn't cached yet
+        # Batch-encode [first_intent, (optional latest_intent), *action_texts] in ONE inference pass
+        latest_vec: list[float] | None = None
         if cached is not None and cached.vector:
-            action_vecs, used_emb = self._encode_texts(action_texts)
             intent_vec = cached.vector
+            if latest_turn_text:
+                batched_vecs, used_emb = self._encode_texts([latest_turn_text, *action_texts])
+                latest_vec = batched_vecs[0]
+                action_vecs = batched_vecs[1:]
+            else:
+                action_vecs, used_emb = self._encode_texts(action_texts)
         else:
-            intent_slice = (cached.intent_text if cached is not None else effective_intent)[:400]
-            batched_vecs, used_emb = self._encode_texts([intent_slice, *action_texts])
-            intent_vec = batched_vecs[0]
-            action_vecs = batched_vecs[1:]
+            if latest_turn_text:
+                batched_vecs, used_emb = self._encode_texts(
+                    [first_turn_text, latest_turn_text, *action_texts]
+                )
+                intent_vec = batched_vecs[0]
+                latest_vec = batched_vecs[1]
+                action_vecs = batched_vecs[2:]
+            else:
+                batched_vecs, used_emb = self._encode_texts([first_turn_text, *action_texts])
+                intent_vec = batched_vecs[0]
+                action_vecs = batched_vecs[1:]
             # Populate cache with the newly computed first-turn intent vector
             now = self._clock()
             sid = (session_id or "default").strip() or "default"
-            h = hashlib.sha256(intent_slice.encode("utf-8")).hexdigest()[:16]
+            h = hashlib.sha256(first_turn_text.encode("utf-8")).hexdigest()[:16]
             with self._lock:
                 self._prune_expired_unlocked(now, cfg.session_ttl_seconds)
                 if len(self._intent_cache) >= cfg.max_sessions and sid not in self._intent_cache:
                     self._intent_cache.popitem(last=False)
                 self._intent_cache[sid] = IntentCacheEntry(
                     session_id=sid,
-                    intent_text=intent_slice,
+                    intent_text=first_turn_text,
                     intent_hash=h,
                     vector=intent_vec,
                     created_at=cached.created_at if cached is not None else now,
@@ -541,7 +580,10 @@ class IntentAligner:
         for (tc_id, name, parsed_args, raw_args_str, schema_desc), a_vec in zip(
             normalized_calls, action_vecs, strict=False
         ):
-            sim = round(max(0.0, _cosine_similarity(intent_vec, a_vec)), 4)
+            base_sim = max(0.0, _cosine_similarity(intent_vec, a_vec))
+            if latest_vec is not None:
+                base_sim = max(base_sim, max(0.0, _cosine_similarity(latest_vec, a_vec)))
+            sim = round(base_sim, 4)
             similarities.append(sim)
 
             name_low = name.lower()
@@ -728,6 +770,39 @@ class IntentAligner:
             used_embedding_backend=used_emb,
         )
 
+    async def aevaluate_tool_calls(
+        self,
+        session_id: str,
+        tool_calls: list[dict[str, Any]],
+        *,
+        user_intent: str = "",
+        tool_schemas: dict[str, str] | None = None,
+        tools_payload: list[dict[str, Any]] | None = None,
+        messages: list[dict[str, Any]] | None = None,
+        risk_score: float = 0.0,
+    ) -> IntentAlignmentResult:
+        """Non-blocking async wrapper offloading CPU-bound ONNX embedding to worker thread."""
+        if self._embedding_backend is not None and tool_calls:
+            return await asyncio.to_thread(
+                self.evaluate_tool_calls,
+                session_id,
+                tool_calls,
+                user_intent=user_intent,
+                tool_schemas=tool_schemas,
+                tools_payload=tools_payload,
+                messages=messages,
+                risk_score=risk_score,
+            )
+        return self.evaluate_tool_calls(
+            session_id,
+            tool_calls,
+            user_intent=user_intent,
+            tool_schemas=tool_schemas,
+            tools_payload=tools_payload,
+            messages=messages,
+            risk_score=risk_score,
+        )
+
     def guard_response_payload(
         self,
         session_id: str,
@@ -736,6 +811,7 @@ class IntentAligner:
         user_intent: str = "",
         tool_schemas: dict[str, str] | None = None,
         tools_payload: list[dict[str, Any]] | None = None,
+        messages: list[dict[str, Any]] | None = None,
         risk_score: float = 0.0,
     ) -> tuple[dict[str, Any], IntentAlignmentResult]:
         """Inspect and circuit-break off-intent ``tool_calls`` in non-streaming responses."""
@@ -760,6 +836,7 @@ class IntentAligner:
             user_intent=user_intent,
             tool_schemas=tool_schemas,
             tools_payload=tools_payload,
+            messages=messages,
             risk_score=risk_score,
         )
         if not result.blocked:
@@ -776,3 +853,36 @@ class IntentAligner:
                 choice["finish_reason"] = "content_filter"
 
         return updated, result
+
+    async def aguard_response_payload(
+        self,
+        session_id: str,
+        response_payload: dict[str, Any],
+        *,
+        user_intent: str = "",
+        tool_schemas: dict[str, str] | None = None,
+        tools_payload: list[dict[str, Any]] | None = None,
+        messages: list[dict[str, Any]] | None = None,
+        risk_score: float = 0.0,
+    ) -> tuple[dict[str, Any], IntentAlignmentResult]:
+        """Non-blocking async response guard offloading ONNX embedding to worker thread."""
+        if self._embedding_backend is not None:
+            return await asyncio.to_thread(
+                self.guard_response_payload,
+                session_id,
+                response_payload,
+                user_intent=user_intent,
+                tool_schemas=tool_schemas,
+                tools_payload=tools_payload,
+                messages=messages,
+                risk_score=risk_score,
+            )
+        return self.guard_response_payload(
+            session_id,
+            response_payload,
+            user_intent=user_intent,
+            tool_schemas=tool_schemas,
+            tools_payload=tools_payload,
+            messages=messages,
+            risk_score=risk_score,
+        )

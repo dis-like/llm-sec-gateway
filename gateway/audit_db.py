@@ -73,7 +73,8 @@ CREATE TABLE IF NOT EXISTS taint_events (
     action TEXT NOT NULL DEFAULT 'allow',
     rule_id TEXT NOT NULL DEFAULT '',
     taint_chain TEXT NOT NULL DEFAULT '[]',
-    detail TEXT NOT NULL DEFAULT ''
+    detail TEXT NOT NULL DEFAULT '',
+    provenance_json TEXT NOT NULL DEFAULT '{}'
 )
 """
 
@@ -170,6 +171,12 @@ class AuditDatabase:
                 await conn.execute(
                     "ALTER TABLE audit_logs ADD COLUMN taint_tags TEXT NOT NULL DEFAULT '[]'"
                 )
+            cursor_t = await conn.execute("PRAGMA table_info(taint_events)")
+            taint_cols = {str(r[1]) for r in await cursor_t.fetchall()}
+            if "provenance_json" not in taint_cols:
+                await conn.execute(
+                    "ALTER TABLE taint_events ADD COLUMN provenance_json TEXT NOT NULL DEFAULT '{}'"
+                )
             for idx_sql in _CREATE_INDEXES_SQL:
                 await conn.execute(idx_sql)
             await conn.commit()
@@ -261,6 +268,16 @@ class AuditDatabase:
             DELETE FROM session_risks
             WHERE id <= COALESCE(
                 (SELECT id FROM session_risks ORDER BY id DESC LIMIT 1 OFFSET ?),
+                0
+            )
+            """,
+            (max_rows,),
+        )
+        await conn.execute(
+            """
+            DELETE FROM taint_events
+            WHERE id <= COALESCE(
+                (SELECT id FROM taint_events ORDER BY id DESC LIMIT 1 OFFSET ?),
                 0
             )
             """,
@@ -519,6 +536,7 @@ class AuditDatabase:
         rule_id: str = "",
         taint_chain: list[str] | None = None,
         detail: str = "",
+        provenance: dict[str, Any] | None = None,
     ) -> int:
         """Persist a dynamic taint source/sink lineage event to SQLite."""
         ts_iso = datetime.now(UTC).isoformat()
@@ -529,8 +547,8 @@ class AuditDatabase:
                 INSERT INTO taint_events (
                     session_id, timestamp, request_id, event_type, taint_label,
                     source_tool, sink_tool, turn_index, action, rule_id,
-                    taint_chain, detail
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    taint_chain, detail, provenance_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     session_id,
@@ -545,6 +563,7 @@ class AuditDatabase:
                     rule_id,
                     json.dumps(taint_chain or [], ensure_ascii=False),
                     str(detail or "")[:400],
+                    json.dumps(provenance or {}, ensure_ascii=False)[:2000],
                 ),
             )
             await conn.commit()
@@ -564,6 +583,7 @@ class AuditDatabase:
         rule_id: str = "",
         taint_chain: list[str] | None = None,
         detail: str = "",
+        provenance: dict[str, Any] | None = None,
     ) -> None:
         try:
             await self.record_taint_event(
@@ -578,6 +598,7 @@ class AuditDatabase:
                 rule_id=rule_id,
                 taint_chain=taint_chain,
                 detail=detail,
+                provenance=provenance,
             )
         except Exception as exc:
             logger.warning("Failed to persist taint event for %s: %s", session_id, exc)
@@ -601,7 +622,7 @@ class AuditDatabase:
                     """
                     SELECT session_id, timestamp, request_id, event_type, taint_label,
                            source_tool, sink_tool, turn_index, action, rule_id,
-                           taint_chain, detail
+                           taint_chain, detail, provenance_json
                     FROM taint_events
                     WHERE session_id = ? AND timestamp >= ?
                     ORDER BY id DESC
@@ -614,7 +635,7 @@ class AuditDatabase:
                     """
                     SELECT session_id, timestamp, request_id, event_type, taint_label,
                            source_tool, sink_tool, turn_index, action, rule_id,
-                           taint_chain, detail
+                           taint_chain, detail, provenance_json
                     FROM taint_events
                     WHERE session_id = ?
                     ORDER BY id DESC
@@ -630,6 +651,10 @@ class AuditDatabase:
                 item["taint_chain"] = json.loads(item["taint_chain"])
             except (TypeError, json.JSONDecodeError):
                 item["taint_chain"] = []
+            try:
+                item["provenance"] = json.loads(item.pop("provenance_json", None) or "{}")
+            except (TypeError, json.JSONDecodeError):
+                item["provenance"] = {}
         return items
 
     async def query_recent_taint_events(

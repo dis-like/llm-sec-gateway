@@ -47,10 +47,10 @@ async def test_metrics_dashboard_and_guard_inspect_playground() -> None:
         async with app.router.lifespan_context(app):
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-                # 1. Version bumped to 3.0.0
+                # 1. Version bumped to 3.1.0
                 h = await client.get("/health")
                 assert h.status_code == 200
-                assert h.json()["version"] == "3.0.0"
+                assert h.json()["version"] == "3.1.0"
 
                 # 2. Zero-build HTML dashboard served at /dashboard
                 dash = await client.get("/dashboard")

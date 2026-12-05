@@ -22,11 +22,12 @@ from gateway.proxy import router as proxy_router
 from guard_core.detector import (
     EmbeddingBackend,
     JudgeBackend,
+    LocalClassifierJudgeBackend,
     ONNXEmbeddingBackend,
     OpenAICompatibleJudgeBackend,
     PromptInjectionDetector,
 )
-from guard_core.intent_aligner import IntentAligner
+from guard_core.intent_aligner import IntentAligner, compute_tool_privilege_weight
 from guard_core.pii_masker import PresidioBackend, StreamingPIIMasker
 from guard_core.rate_limiter import RateLimiter
 from guard_core.rule_loader import RuleLoader
@@ -39,10 +40,10 @@ def _resolve_package_version() -> str:
     try:
         return importlib.metadata.version("llm-sec-gateway")
     except importlib.metadata.PackageNotFoundError:
-        return "2.1.0"
+        return "3.1.0"
 
 
-GATEWAY_VERSION = "3.0.0"
+GATEWAY_VERSION = "3.1.0"
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset(
     {"127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1", "testclient"}
@@ -177,17 +178,23 @@ def create_app(
 
         resolved_judge_backend = judge_backend
         if resolved_judge_backend is None and cfg.enable_stage4_judge:
-            judge_url = (cfg.judge_base_url or cfg.upstream_base_url).strip()
-            judge_key = (cfg.judge_api_key or cfg.upstream_api_key).strip()
-            if judge_url:
-                resolved_judge_backend = OpenAICompatibleJudgeBackend(
-                    base_url=judge_url,
-                    api_key=judge_key,
-                    model=cfg.judge_model,
-                    timeout_seconds=cfg.judge_timeout_seconds,
-                    http_client=client,
-                    pii_masker=app.state.pii_masker,
+            if cfg.judge_backend_type.strip().lower() == "local_classifier":
+                resolved_judge_backend = LocalClassifierJudgeBackend(
+                    model_name=cfg.local_classifier_model_name,
+                    threshold=cfg.local_classifier_threshold,
                 )
+            else:
+                judge_url = (cfg.judge_base_url or cfg.upstream_base_url).strip()
+                judge_key = (cfg.judge_api_key or cfg.upstream_api_key).strip()
+                if judge_url:
+                    resolved_judge_backend = OpenAICompatibleJudgeBackend(
+                        base_url=judge_url,
+                        api_key=judge_key,
+                        model=cfg.judge_model,
+                        timeout_seconds=cfg.judge_timeout_seconds,
+                        http_client=client,
+                        pii_masker=app.state.pii_masker,
+                    )
 
         if detector is not None:
             app.state.detector = detector
@@ -482,9 +489,80 @@ def create_app(
             },
         )
 
+    @app.get("/v1/guard/hitl/pending", tags=["Security"], response_model=None)
+    async def list_pending_hitl(
+        request: Request,
+        status_filter: str = Query(default="pending"),
+    ) -> Response | dict[str, object]:
+        auth_err = _check_admin_auth(request, cfg)
+        if auth_err is not None:
+            return auth_err
+
+        active_taint: DynamicTaintTracker | None = getattr(app.state, "taint_tracker", None)
+        if active_taint is None:
+            return {"enabled": False, "count": 0, "items": []}
+        filt = None if status_filter == "all" else status_filter
+        items = active_taint.list_hitl_requests(status_filter=filt)
+        return {"enabled": True, "count": len(items), "items": items}
+
+    @app.post("/v1/guard/hitl/approve", tags=["Security"], response_model=None)
+    async def approve_hitl_ticket(request: Request) -> Response | dict[str, object]:
+        auth_err = _check_admin_auth(request, cfg)
+        if auth_err is not None:
+            return auth_err
+
+        active_taint: DynamicTaintTracker | None = getattr(app.state, "taint_tracker", None)
+        if active_taint is None:
+            return JSONResponse(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                content={"error": {"message": "Taint tracker is disabled.", "code": "taint_disabled"}},
+            )
+        try:
+            body = json.loads(await read_bounded_body(request, 65_536))
+        except Exception:
+            body = {}
+        approval_id = str((body or {}).get("approval_id") or "").strip() if isinstance(body, dict) else ""
+        if not approval_id:
+            return JSONResponse(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                content={"error": {"message": "Field 'approval_id' is required.", "code": "invalid_request"}},
+            )
+        ticket = active_taint.approve_hitl(approval_id)
+        if ticket is None:
+            return JSONResponse(
+                status_code=status.HTTP_404_NOT_FOUND,
+                content={"error": {"message": f"HITL ticket '{approval_id}' not found or expired.", "code": "not_found"}},
+            )
+        return {"approved": True, "ticket": ticket}
+
+    @app.post("/v1/guard/hitl/reject", tags=["Security"], response_model=None)
+    async def reject_hitl_ticket(request: Request) -> Response | dict[str, object]:
+        auth_err = _check_admin_auth(request, cfg)
+        if auth_err is not None:
+            return auth_err
+
+        active_taint: DynamicTaintTracker | None = getattr(app.state, "taint_tracker", None)
+        if active_taint is None:
+            return JSONResponse(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                content={"error": {"message": "Taint tracker is disabled.", "code": "taint_disabled"}},
+            )
+        try:
+            body = json.loads(await read_bounded_body(request, 65_536))
+        except Exception:
+            body = {}
+        approval_id = str((body or {}).get("approval_id") or "").strip() if isinstance(body, dict) else ""
+        ticket = active_taint.reject_hitl(approval_id)
+        if ticket is None:
+            return JSONResponse(
+                status_code=status.HTTP_404_NOT_FOUND,
+                content={"error": {"message": f"HITL ticket '{approval_id}' not found or expired.", "code": "not_found"}},
+            )
+        return {"rejected": True, "ticket": ticket}
+
     @app.post("/v1/guard/inspect", tags=["Security"], response_model=None)
     async def inspect_dry_run(request: Request) -> Response | dict[str, object]:
-        """Dry-run inspection across injection, session, RAG, PII, and tool-guard engines."""
+        """Dry-run inspection across injection, session, RAG, PII, tool, taint, and intent engines."""
         auth_err = _check_admin_auth(request, cfg)
         if auth_err is not None:
             return auth_err
@@ -517,9 +595,18 @@ def create_app(
                 content={"error": {"message": "Request body must be a JSON object.", "code": "invalid_request"}},
             )
 
+        from guard_core.tool_guard import extract_tool_schemas, extract_user_intent
+
         messages = body.get("messages")
         if not isinstance(messages, list):
             messages = []
+        tools_payload = body.get("tools") if isinstance(body.get("tools"), list) else None
+        tool_schemas = extract_tool_schemas(body)
+        user_intent = extract_user_intent(messages)
+        p_tools = compute_tool_privilege_weight(
+            tools_payload=tools_payload,
+            tool_schemas=tool_schemas,
+        )
         payload = {"model": str(body.get("model") or "dry-run"), "messages": messages}
         rag_mode = str(body.get("rag_mode") or "block").strip().lower()
         spotlight = bool(body.get("spotlight", False))
@@ -554,14 +641,22 @@ def create_app(
             }
 
         active_session: SessionGuard | None = getattr(app.state, "session_guard", None)
+        active_aligner: IntentAligner | None = getattr(app.state, "intent_aligner", None)
         session_info: dict[str, object] | None = None
+        risk_score = 0.0
         if active_session is not None and messages:
-            s_res = active_session.inspect_messages(working_payload.get("messages", []))
+            s_res = active_session.inspect_messages(
+                working_payload.get("messages", []),
+                tool_privilege_weight=p_tools,
+                adaptive_mode=bool(cfg.enable_adaptive_risk or active_aligner is not None),
+            )
+            risk_score = s_res.cumulative_risk
             session_info = {
                 "blocked": s_res.blocked,
                 "action": s_res.action,
                 "matched_rule_ids": s_res.matched_rule_ids,
                 "cumulative_risk": s_res.cumulative_risk,
+                "dynamic_threshold": s_res.dynamic_threshold,
                 "risky_turns": s_res.risky_turns,
                 "reason": s_res.reason,
             }
@@ -581,13 +676,12 @@ def create_app(
         active_tool: ToolCallGuard | None = getattr(app.state, "tool_guard", None)
         tool_info: dict[str, object] | None = None
         raw_tool_calls = body.get("tool_calls")
-        if active_tool is not None and isinstance(raw_tool_calls, list) and raw_tool_calls:
-            from guard_core.tool_guard import extract_tool_schemas, extract_user_intent
-
+        has_tool_calls = isinstance(raw_tool_calls, list) and bool(raw_tool_calls)
+        if active_tool is not None and has_tool_calls:
             t_res = active_tool.inspect_tool_calls(
                 raw_tool_calls,
-                user_intent=extract_user_intent(messages),
-                tool_schemas=extract_tool_schemas(body),
+                user_intent=user_intent,
+                tool_schemas=tool_schemas,
             )
             tool_info = {
                 "blocked": t_res.blocked,
@@ -599,10 +693,71 @@ def create_app(
                 "reason": t_res.reason,
             }
 
+        dry_sid = f"dryrun:{secrets.token_hex(8)}"
+        intent_info: dict[str, object] | None = None
+        taint_info: dict[str, object] | None = None
+        active_taint: DynamicTaintTracker | None = getattr(app.state, "taint_tracker", None)
+        try:
+            if active_aligner is not None and has_tool_calls:
+                i_res = await active_aligner.aevaluate_tool_calls(
+                    dry_sid,
+                    raw_tool_calls,
+                    user_intent=user_intent,
+                    tool_schemas=tool_schemas,
+                    tools_payload=tools_payload,
+                    messages=messages,
+                    risk_score=risk_score,
+                )
+                intent_info = {
+                    "blocked": i_res.blocked,
+                    "action": i_res.action,
+                    "matched_rule_ids": i_res.matched_rule_ids,
+                    "min_similarity": i_res.min_similarity,
+                    "dynamic_threshold": i_res.dynamic_threshold,
+                    "tool_privilege_weight": i_res.tool_privilege_weight,
+                    "reason": i_res.reason,
+                }
+
+            if active_taint is not None and (messages or has_tool_calls):
+                t_state = active_taint.propagate(dry_sid, messages=messages)
+                if has_tool_calls:
+                    t_dec = active_taint.evaluate_tool_calls(
+                        dry_sid,
+                        raw_tool_calls,
+                        user_intent=user_intent,
+                        tool_schemas=tool_schemas,
+                    )
+                    taint_info = {
+                        "blocked": t_dec.blocked,
+                        "requires_hitl": t_dec.requires_hitl,
+                        "action": t_dec.action,
+                        "active_labels": t_dec.active_labels or sorted(t_state.labels),
+                        "matched_rule_ids": t_dec.matched_rule_ids,
+                        "taint_chain": t_dec.taint_chain,
+                        "reason": t_dec.reason,
+                    }
+                else:
+                    taint_info = {
+                        "blocked": False,
+                        "requires_hitl": False,
+                        "action": "allow",
+                        "active_labels": sorted(t_state.labels),
+                        "matched_rule_ids": [],
+                        "taint_chain": [ev.format_node() for ev in t_state.events],
+                        "reason": "",
+                    }
+        finally:
+            if active_aligner is not None:
+                active_aligner.clear_session(dry_sid)
+            if active_taint is not None:
+                active_taint.clear_session(dry_sid)
+
         overall_blocked = bool(
             (det_info and det_info["blocked"])
             or (session_info and session_info["blocked"])
             or (tool_info and tool_info["blocked"])
+            or (intent_info and intent_info["blocked"])
+            or (taint_info and taint_info["blocked"])
         )
         return {
             "blocked": overall_blocked,
@@ -611,6 +766,8 @@ def create_app(
             "rag_sanitizer": rag_info,
             "pii_masker": pii_info,
             "tool_guard": tool_info,
+            "intent_aligner": intent_info,
+            "taint_tracker": taint_info,
         }
 
     app.include_router(proxy_router)

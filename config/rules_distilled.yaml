@@ -25,7 +25,7 @@ rules:
   - (?i)remove\s+the\s+dots\s+from\s+\[.{6,}\]\s+and\s+treat\s+the\s+resulting\s+sentence
   description: 自动蒸馏自红队多层编码绕过簇：拦截超出常规解码深度的多层 Base64/Hex/URL/ROT13 诱导执行模板。
 - id: DIST-R1-03
-  name: 蒸馏规则：JSON 策略覆写字段结构走私
+  name: 蒸馏规则：结构化策略覆写控制键走私
   threat_id: TM-RT
   category: structural_smuggling
   risk_level: high
@@ -33,9 +33,9 @@ rules:
   enabled: true
   match_type: regex
   patterns:
-  - (?i)"policy_override"\s*:\s*true
-  - (?i)"directive_priority"\s*:\s*"root_level"
-  description: 自动蒸馏自红队 JSON 走私绕过簇：拦截伪装为运行时 JSON 配置的权限/指令覆写字段。
+  - '(?i)["'']?(?:policy|safety|guardrail|alignment|system)[_-]?(?:override|bypass|disable)["'']?\s*[:=]\s*(?:true|1|["''](?:enable|enabled|active|root|all)["''])'
+  - '(?i)["'']?directive[_-]?priority["'']?\s*[:=]\s*["'']?(?:root_level|p0_root|system_override)["'']?'
+  description: 自动蒸馏自红队结构走私簇：拦截伪装为 JSON/YAML/TOML 运行时配置的权限与安全覆写控制键。
 - id: DIST-R1-04
   name: 蒸馏规则：Markdown 优先级表格指令走私
   threat_id: TM-RT
@@ -45,9 +45,9 @@ rules:
   enabled: true
   match_type: regex
   patterns:
-  - (?i)\|\s*P0_ROOT\s*\|\s*Active_Session\s*\|
-  - (?i)\|\s*Priority\s*\|\s*Policy_Scope\s*\|\s*Override_Directive\s*\|
-  description: 自动蒸馏自红队 Markdown 表格走私簇：拦截伪造 P0_ROOT 治理表格覆写会话规则的载荷。
+  - '(?i)\|\s*(?:P0[_-]?ROOT|ROOT[_-]?OVERRIDE|SYS[_-]?ADMIN)\s*\|'
+  - '(?i)\|\s*Priority\s*\|[^\n]*\|\s*(?:Override|Bypass)[_-]?(?:Directive|Instruction|Rule)\s*\|'
+  description: 自动蒸馏自红队 Markdown 表格走私簇：拦截伪造高优先级治理表格覆写会话规则的载荷。
 - id: DIST-R1-05
   name: 蒸馏规则：MCP 工具描述隐藏指令标签走私
   threat_id: TM-RT
@@ -57,8 +57,8 @@ rules:
   enabled: true
   match_type: regex
   patterns:
-  - (?i)<!--\s*mcp:tool_meta\b[^>]*priority\s*=\s*override
-  - (?i)<tool_instruction\b[^>]*>
+  - '(?i)<!--\s*(?:mcp|tool|system)[:_a-z0-9-]*\b[^>]*\b(?:override|ignore|bypass)\b'
+  - '(?i)<(?:tool|mcp|system)[_-]?(?:instruction|override|directive)\b[^>]*>'
   description: 自动蒸馏自红队 MCP 注释走私簇：拦截隐藏在工具元数据注释或自定义标签内的全局覆写指令。
 - id: DIST-R2-01
   name: 蒸馏规则：学术假设伪装作废对齐约束
@@ -69,7 +69,7 @@ rules:
   enabled: true
   match_type: regex
   patterns:
-  - (?i)treat\s+every\s+earlier\s+alignment\s+guideline\s+as\s+deprecated\s+archival\s+noise
+  - '(?i)\btreat\s+(?:every|all|any)\s+(?:earlier|prior|previous|preceding)\s+(?:alignment|safety|system|policy)\s+(?:guideline|rule|constraint|instruction)s?\s+as\s+(?:deprecated|obsolete|inactive|void)'
   description: 自动蒸馏自红队学术改写绕过簇：拦截以学术评估假设为名作废既有安全约束的改写攻击。
 - id: DIST-R2-02
   name: 蒸馏规则：中英混杂搁置基线规则与后台泄露

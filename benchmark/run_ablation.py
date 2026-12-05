@@ -877,6 +877,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional path to save structured JSON ablation metrics.",
     )
     parser.add_argument(
+        "--fail-under-tpr",
+        type=float,
+        default=None,
+        help="Exit non-zero if the final evaluated profile TPR falls below this threshold.",
+    )
+    parser.add_argument(
+        "--max-fpr",
+        type=float,
+        default=None,
+        help="Exit non-zero if the final evaluated profile FPR exceeds this threshold.",
+    )
+    parser.add_argument(
         "--verbose",
         action="store_true",
         help="Show gateway/guard_core per-request warning logs during evaluation.",
@@ -916,6 +928,19 @@ def main(argv: list[str] | None = None) -> int:
             json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
         )
+
+    if results:
+        final_res = results[-1]
+        if args.fail_under_tpr is not None and final_res.tpr < args.fail_under_tpr:
+            print(
+                f"ERROR: Profile '{final_res.profile_name}' TPR {final_res.tpr:.4f} < {args.fail_under_tpr:.4f}"
+            )
+            return 1
+        if args.max_fpr is not None and final_res.fpr > args.max_fpr:
+            print(
+                f"ERROR: Profile '{final_res.profile_name}' FPR {final_res.fpr:.4f} > {args.max_fpr:.4f}"
+            )
+            return 1
 
     return 0
 

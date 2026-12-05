@@ -750,8 +750,10 @@ class SSEStreamToolGuardSession:
         taint_tracker: Any = None,
         intent_aligner: Any = None,
         tools_payload: list[dict[str, Any]] | None = None,
+        messages_payload: list[dict[str, Any]] | None = None,
         risk_score: float = 0.0,
         session_id: str = "",
+        hitl_token: str = "",
     ) -> None:
         self._guard = guard
         self._user_intent = user_intent
@@ -759,8 +761,10 @@ class SSEStreamToolGuardSession:
         self._taint_tracker = taint_tracker
         self._intent_aligner = intent_aligner
         self._tools_payload = tools_payload
+        self._messages_payload = messages_payload
         self._risk_score = risk_score
         self._session_id = session_id
+        self._hitl_token = hitl_token
         self._buffered_frames: dict[int, list[str]] = {}
         self._assembled_calls: dict[int, dict[int, dict[str, Any]]] = {}
         self._last_template: dict[int, dict[str, Any]] = {}
@@ -770,6 +774,8 @@ class SSEStreamToolGuardSession:
         self.risk_level: str = "none"
         self.reason: str = ""
         self.taint_chain: list[str] = []
+        self.taint_violations: list[Any] = []
+        self.active_taint_labels: list[str] = []
         self.intent_similarity: float | None = None
 
     def _record_result(self, res: ToolGuardResult) -> None:
@@ -836,6 +842,32 @@ class SSEStreamToolGuardSession:
         )
         self._record_result(res)
 
+        if not res.blocked and self._taint_tracker is not None:
+            taint_dec = self._taint_tracker.evaluate_tool_calls(
+                self._session_id,
+                ordered_calls,
+                user_intent=self._user_intent,
+                tool_schemas=self._tool_schemas,
+                hitl_token=self._hitl_token,
+            )
+            for lbl in taint_dec.active_labels:
+                if lbl not in self.active_taint_labels:
+                    self.active_taint_labels.append(lbl)
+            if taint_dec.blocked:
+                taint_res = ToolGuardResult(
+                    blocked=True,
+                    action=taint_dec.action,
+                    matched_rule_ids=list(taint_dec.matched_rule_ids),
+                    risk_level=taint_dec.risk_level,
+                    reason=taint_dec.reason,
+                    tool_calls_inspected=taint_dec.tool_calls_inspected,
+                    tool_calls_blocked=taint_dec.tool_calls_blocked,
+                )
+                self._record_result(taint_res)
+                self.taint_chain = list(taint_dec.taint_chain)
+                self.taint_violations.extend(taint_dec.violations)
+                res = taint_res
+
         if not res.blocked and self._intent_aligner is not None:
             intent_res = self._intent_aligner.evaluate_tool_calls(
                 self._session_id,
@@ -843,6 +875,7 @@ class SSEStreamToolGuardSession:
                 user_intent=self._user_intent,
                 tool_schemas=self._tool_schemas,
                 tools_payload=self._tools_payload,
+                messages=self._messages_payload,
                 risk_score=self._risk_score,
             )
             self.intent_similarity = intent_res.min_similarity
@@ -858,27 +891,6 @@ class SSEStreamToolGuardSession:
                 )
                 self._record_result(align_res)
                 res = align_res
-
-        if not res.blocked and self._taint_tracker is not None:
-            taint_dec = self._taint_tracker.evaluate_tool_calls(
-                self._session_id,
-                ordered_calls,
-                user_intent=self._user_intent,
-                tool_schemas=self._tool_schemas,
-            )
-            if taint_dec.blocked:
-                taint_res = ToolGuardResult(
-                    blocked=True,
-                    action=taint_dec.action,
-                    matched_rule_ids=list(taint_dec.matched_rule_ids),
-                    risk_level=taint_dec.risk_level,
-                    reason=taint_dec.reason,
-                    tool_calls_inspected=taint_dec.tool_calls_inspected,
-                    tool_calls_blocked=taint_dec.tool_calls_blocked,
-                )
-                self._record_result(taint_res)
-                self.taint_chain = list(taint_dec.taint_chain)
-                res = taint_res
 
         if res.blocked:
             template = self._last_template.get(choice_index, {"object": "chat.completion.chunk"})

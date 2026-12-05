@@ -89,6 +89,6 @@ async def test_health_endpoint(tmp_path: Path) -> None:
             assert resp.status_code == 200
             body = resp.json()
             assert body["status"] == "ok"
-            assert body["version"] == "3.0.0"
+            assert body["version"] == "3.1.0"
             assert body["rules_loaded"] >= 6
             assert body["pii_rules_loaded"] >= 4

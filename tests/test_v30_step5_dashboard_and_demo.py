@@ -39,7 +39,7 @@ async def test_dashboard_v3_strict_csp_and_no_inline_styles(tmp_path: Path) -> N
             health = await client.get("/health")
             assert health.status_code == 200
             h_json = health.json()
-            assert h_json["version"] == "3.0.0"
+            assert h_json["version"] == "3.1.0"
             assert h_json["taint_tracker_enabled"] is True
             assert h_json["intent_aligner_enabled"] is True
             assert h_json["dynamic_threshold_enabled"] is True
@@ -157,4 +157,4 @@ def test_release_v300_docs_and_metadata_exist() -> None:
     assert (PROJECT_ROOT / "CHANGELOG.md").exists()
     assert (PROJECT_ROOT / "docs" / "COMPETITION_PITCH_V3.md").exists()
     pyproject_text = (PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "3.0.0"' in pyproject_text
+    assert 'version = "3.1.0"' in pyproject_text
